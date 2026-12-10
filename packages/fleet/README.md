@@ -35,6 +35,20 @@ nothing is launched and no store file is written.
 
 `fleet`.
 
+## The board
+
+The crew's board is written through `@juicesharp/rpiv-todo`'s own replay and reducer, so the
+package's own replay is the authority for what the board holds.
+
+**The board is awaited, never sampled.** The neighbour is resolved lazily, once, and the
+module handle is assigned only when that resolution settles. `openRowsFor` (the retire
+guard's read) and `closeRetiredWorkerRows` therefore await the warm-up before reading the
+handle. The trap is the other ordering: a call that samples the handle first sees `null`
+and reports the package as not installed while it is present and healthy, so a retirement
+answers that the worker's rows stay open. The `the board needs @juicesharp/rpiv-todo, which
+is not installed` text is produced only when the resolution itself reports the neighbour
+absent, and a new caller of the board awaits the warm-up rather than sampling it.
+
 ## Works better with
 
 | Neighbour | You gain | You lose without it | Install |

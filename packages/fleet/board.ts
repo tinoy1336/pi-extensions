@@ -169,15 +169,16 @@ export function openRowsOf(rows: BoardRow[], worker: string): OpenRow[] {
  * owns on it. Read-only — it replays the branch and writes nothing, neither to the
  * board nor anywhere else, so a refusal leaves the session exactly as it found it.
  */
-export function openRowsFor(session: BoardSession, worker: string): OpenRow[] {
-	const api = board;
-	if (!api) {
-		// The neighbour is resolved on first use: this call reports it (once, by name) and the
-		// next one has it. An unreadable board means no rows are visible, never a throw.
-		void warmBoard();
+export async function openRowsFor(session: BoardSession, worker: string): Promise<OpenRow[]> {
+	// Await the resolution rather than reading the module handle: the handle is assigned
+	// only when the neighbour's import chain settles, so a read taken first sees null and
+	// would report a board with no rows while the package is present.
+	if (!(await warmBoard()) || !board) {
+		// An unreadable board means no rows are visible, never a throw. The neighbour's
+		// absence is already reported by name, once, through optionalNeighbour.
 		return [];
 	}
-	const state = api.replayFromBranch({ sessionManager: session });
+	const state = board.replayFromBranch({ sessionManager: session });
 	return openRowsOf((state.tasks ?? []) as BoardRow[], worker);
 }
 
@@ -387,10 +388,15 @@ export interface BoardReport {
  * open and is reported; nothing is ever silently dropped, and a failed append
  * leaves the report saying the rows are still open.
  */
-export function closeRetiredWorkerRows(retiring: CrewPeer, ctx: BoardCtx): BoardReport {
-	const api = board;
+export async function closeRetiredWorkerRows(
+	retiring: CrewPeer,
+	ctx: BoardCtx,
+): Promise<BoardReport> {
+	// Resolve before deciding anything: the handle is null until the neighbour's import
+	// chain settles, and reading it first made a present package report itself missing.
+	const warmed = await warmBoard();
+	const api = warmed ? board : null;
 	if (!api) {
-		void warmBoard();
 		return {
 			closed: [],
 			untouched: [],

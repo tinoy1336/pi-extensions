@@ -420,7 +420,7 @@ export default function (pi: ExtensionAPI): void {
 				changed = true;
 			}
 			if (changed) roster.save(r);
-			const boardOut = closeBoardRows(r, boardRetirements);
+			const boardOut = await closeBoardRows(r, boardRetirements);
 			const crewOut = r.crew.map((w) => {
 				const row = rows.find((x) => x.id === w.asyncRunId);
 				trackRun(w);
@@ -1448,7 +1448,7 @@ export default function (pi: ExtensionAPI): void {
 				// silent.
 				hookLog("fleet", "board-guard-unavailable", { worker: w.name, action });
 			} else {
-				const openRows = board.openRowsFor(boardSessionNow, w.name);
+				const openRows = await board.openRowsFor(boardSessionNow, w.name);
 				if (openRows.length > 0) {
 					return ok(
 						json({
@@ -1473,7 +1473,7 @@ export default function (pi: ExtensionAPI): void {
 			if (pre.state === "retired") {
 				releaseClaim(ioRoot(), w);
 				roster.save(r);
-				const boardOut = closeBoardRows(r, [w]);
+				const boardOut = await closeBoardRows(r, [w]);
 				return ok(
 					json({
 						ok: true,
@@ -1511,7 +1511,7 @@ export default function (pi: ExtensionAPI): void {
 			roster.save(r);
 			// Only a SETTLED retirement closes board rows: a worker still `retiring` has
 			// not stopped, and the rows it holds may yet be finished by it.
-			const boardOut = post.state === "retired" ? closeBoardRows(r, [w]) : [];
+			const boardOut = post.state === "retired" ? await closeBoardRows(r, [w]) : [];
 			return ok(
 				json({
 					ok: true,
@@ -2552,7 +2552,7 @@ export default function (pi: ExtensionAPI): void {
 	 * any of its rows is still open. The reconcile and the gone-run pass close the
 	 * rows of workers no caller can be refused for.
 	 */
-	function closeBoardRows(r: roster.Roster, workers: roster.Worker[]): unknown[] {
+	async function closeBoardRows(r: roster.Roster, workers: roster.Worker[]): Promise<unknown[]> {
 		const session = boardSession();
 		if (!session || workers.length === 0) return [];
 		const sidNow = sid(crewCtx ?? {});
@@ -2563,7 +2563,7 @@ export default function (pi: ExtensionAPI): void {
 			);
 		const out: unknown[] = [];
 		for (const w of workers) {
-			const report = board.closeRetiredWorkerRows(
+			const report = await board.closeRetiredWorkerRows(
 				{ name: w.name, scope: w.scope, authored: w.authored },
 				{ session, sid: sidNow, crew: r.crew, emit },
 			);
