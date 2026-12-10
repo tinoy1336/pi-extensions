@@ -30,6 +30,7 @@
 		"roster.ts",
 		"section.ts",
 		"status.ts",
+		"supervisor.ts",
 		"README.md",
 		"LICENSE"
 	],

@@ -35,10 +35,10 @@ nothing is launched and no store file is written.
 
 `fleet`.
 
-## The board
+## The board and the claims
 
-The crew's board is written through `@juicesharp/rpiv-todo`'s own replay and reducer, so the
-package's own replay is the authority for what the board holds.
+The crew's board is written through `@juicesharp/rpiv-todo`'s own replay and reducer, and
+every worker write is checked against `@tinoy/pi-io-guard`'s claim record for that worker.
 
 **The board is awaited, never sampled.** The neighbour is resolved lazily, once, and the
 module handle is assigned only when that resolution settles. `openRowsFor` (the retire
@@ -48,6 +48,24 @@ and reports the package as not installed while it is present and healthy, so a r
 answers that the worker's rows stay open. The `the board needs @juicesharp/rpiv-todo, which
 is not installed` text is produced only when the resolution itself reports the neighbour
 absent, and a new caller of the board awaits the warm-up rather than sampling it.
+
+**A claim grows only through a supervisor approval.** The `widen` action extends a live
+worker's claim with the paths that worker discovered mid-task. It requires the id of the
+worker's own supervisor request — the file pi-subagents wrote for that run under
+`<temp root>/supervisor-channels/<run>-<agent>-<childIndex>/requests/` — and refuses a
+request that is missing, belongs to another run, asks for no decision (`progress_update`),
+or has expired. The extension goes through io-guard's `writeClaim` at the generation the
+claim already carries, so the running worker's guard accepts its next write, and the roster
+carries the added paths so the overlap check sees them. Each extension is logged to the hook
+log with the worker, the paths added and the reason. Nothing widens on its own: a write
+refusal, the guard and the worker itself extend nothing, and only `owns` grows — `exclusive`
+is untouched.
+
+**A reclaimed claim is refused before the write.** `writeClaim` rebuilds the record from
+its arguments, so it drops `reclaimedAt`, and an extension that reached it would revive
+ownership the foreman had withdrawn while leaving the worker's guard reading a claim it no
+longer holds. The refusal is therefore part of the extension, not a courtesy: a widening
+never restores a reclaimed claim, and a reclaim stays the one thing that ends an ownership.
 
 ## Works better with
 

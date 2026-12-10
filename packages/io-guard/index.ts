@@ -264,7 +264,7 @@ export default function (pi: ExtensionAPI): void {
 				!isAlwaysAllowed(path, me.worker, homedir(), join(IO_ROOT, "tmp", me.worker))
 			) {
 				return refuse(
-					`refused: ${path} is outside ${me.worker}'s claim (${claim.owns.join(", ") || "none"}).`,
+					`refused: ${path} is outside ${me.worker}'s claim (${claim.owns.join(", ") || "none"}). A path the work really needs is extended only by the foreman, through the supervisor channel: ask it with contact_supervisor, and it widens the claim with fleet widen, naming that request's id. Never retry the write and never route around it.`,
 				);
 			}
 

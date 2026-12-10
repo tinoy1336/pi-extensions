@@ -66,6 +66,7 @@ const EXPECTED_FILES = {
 		"roster.ts",
 		"section.ts",
 		"status.ts",
+		"supervisor.ts",
 	],
 	"@tinoy/pi-io-guard": [
 		"LICENSE",

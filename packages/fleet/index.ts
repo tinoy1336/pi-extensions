@@ -77,6 +77,7 @@ import {
 	warmCheck,
 	workerUsage,
 } from "./status.ts";
+import * as supervisor from "./supervisor.ts";
 
 const FATIGUE_TOKENS = 800_000;
 
@@ -206,6 +207,7 @@ export default function (pi: ExtensionAPI): void {
 		"roster",
 		"hire",
 		"assign",
+		"widen",
 		"steer",
 		"retire",
 		"review",
@@ -515,7 +517,7 @@ export default function (pi: ExtensionAPI): void {
 			// The name is the CALLER's, and this is the first thing hire checks, so a
 			// name-less hire leaves nothing behind — no roster entry, no claim, no spawn. It
 			// is refused here rather than by a `required` in the parameter schema because one
-			// flat object serves all nine actions; see the note above that schema. There is no
+			// flat object serves every action; see the note above that schema. There is no
 			// default pool to fall back on, by design.
 			if (!name)
 				return refuse(
@@ -1704,6 +1706,110 @@ export default function (pi: ExtensionAPI): void {
 				{ ok: true, action, worker: w.name },
 			);
 		}
+		// ── widen ──
+		// Extend a LIVE worker's claim with a supervisor approval. Reached only from this
+		// tool, which a worker process does not have at all, and gated on the request the run
+		// wrote for a decision and the foreman answered: nothing widens on a write refusal,
+		// from the guard, or from the worker side, because a claim that grows on its own is
+		// not a claim. The record is written with io-guard's own claim API at the generation
+		// it already carries, so the running worker's guard keeps accepting its writes — a
+		// reclaim is the only thing that moves the generation.
+		if (action === "widen") {
+			if (w.state !== "live")
+				return refuse(
+					action,
+					`${w.name} is ${w.state} — only a live run's claim can be extended; a worker that is not working cannot discover new scope.`,
+				);
+			if (w.handleUnverified)
+				return refuse(
+					action,
+					`${w.name}'s run handle is unresolved, so the approval cannot be matched to its run — run fleet roster first.`,
+				);
+			if (!w.asyncRunId)
+				return refuse(
+					action,
+					`${w.name} has no run id, so no supervisor channel can be found for it.`,
+				);
+			const reason = typeof args.reason === "string" ? args.reason.trim() : "";
+			if (!reason)
+				return refuse(
+					action,
+					"widen needs reason — what the worker discovered, in the words the record will keep.",
+				);
+			const requestId = typeof args.requestId === "string" ? args.requestId.trim() : "";
+			if (!requestId)
+				return refuse(
+					action,
+					`widen needs requestId — the id of ${w.name}'s supervisor request that asked for this decision. An approval with no request behind it does not exist.`,
+				);
+			const added = normalizeOwns(Array.isArray(args.owns) ? (args.owns as string[]) : []);
+			if (!added.ok) return refuse(action, added.message);
+			if (added.tokens.length === 0)
+				return refuse(action, "widen adds nothing: pass owns:[...] with the paths to add.");
+			const approval = supervisor.approvalFor(w.asyncRunId, requestId);
+			if (!approval.ok) return refuse(action, approval.message);
+			const conflict = claimConflict(roster.claims(r, w.name), added.tokens);
+			if (conflict) return refuse(action, overlapMessage(added.tokens, conflict));
+			const claim = readClaim(ioRoot(), w.name);
+			if (!claim)
+				return refuse(
+					action,
+					`no claim record for ${w.name} — the guard fails closed on a missing claim, so there is nothing to extend.`,
+				);
+			if (claim.reclaimedAt)
+				return refuse(
+					action,
+					`${w.name}'s claim was reclaimed at ${new Date(claim.reclaimedAt).toISOString()} — ownership was withdrawn, and a reclaim is not undone by a widening.`,
+				);
+			const nextOwns = [...new Set([...claim.owns, ...added.tokens])];
+			const grew = added.tokens.filter((p) => !claim.owns.includes(p));
+			if (grew.length === 0)
+				return ok(
+					json({
+						ok: true,
+						action,
+						worker: w.name,
+						added: [],
+						claims: { owns: claim.owns, exclusive: claim.exclusive },
+						notice: "every named path is already in the claim, so nothing was written.",
+					}),
+					{ ok: true, action, worker: w.name },
+				);
+			writeClaim(
+				ioRoot(),
+				{
+					worker: w.name,
+					sessionId: claim.sessionId,
+					scope: claim.scope,
+					owns: nextOwns,
+					exclusive: claim.exclusive,
+				},
+				claim.generation,
+			);
+			w.owns = nextOwns;
+			roster.save(r);
+			hookLog("fleet", "claim-widened", {
+				worker: w.name,
+				added: grew,
+				reason,
+				requestId,
+				requestReason: approval.request.reason,
+				owns: nextOwns,
+			});
+			return ok(
+				json({
+					ok: true,
+					action,
+					worker: w.name,
+					added: grew,
+					reason,
+					authorisedBy: { requestId, requestReason: approval.request.reason },
+					claims: { owns: nextOwns, exclusive: claim.exclusive },
+					nextLegalActions: nextLegal(w),
+				}),
+				{ ok: true, action, worker: w.name },
+			);
+		}
 		return refuse(action, `unknown action '${action}'.`);
 	}
 
@@ -1711,14 +1817,15 @@ export default function (pi: ExtensionAPI): void {
 		name: "fleet",
 		label: "Fleet",
 		description:
-			"Manage the named crew (foreman mode only). Replaces `subagent`: hire/assign/steer/retire/review/roster by WORKER NAME — the tool owns name→run-id, measures idle time, decides warm reuse itself, and enforces one-writer and non-author review rules. hire REQUIRES a name and the CALLING MODEL supplies it: there is no default name pool, and a name is a person's first name (alice, bob), never a label for the work. assign/steer/retire address the name a worker already has, so nothing here renames a worker. `handoff` publishes the crew for a successor session and `adopt` takes a published crew over. ONE crew action per assistant turn: a second fleet call in the same turn is refused.",
+			"Manage the named crew (foreman mode only). Replaces `subagent`: hire/assign/widen/steer/retire/review/roster by WORKER NAME — the tool owns name→run-id, measures idle time, decides warm reuse itself, and enforces one-writer and non-author review rules. hire REQUIRES a name and the CALLING MODEL supplies it: there is no default name pool, and a name is a person's first name (alice, bob), never a label for the work. assign/steer/retire address the name a worker already has, so nothing here renames a worker. `widen` extends a LIVE worker's claim, and only against the supervisor request that run wrote and you answered. `handoff` publishes the crew for a successor session and `adopt` takes a published crew over. ONE crew action per assistant turn: a second fleet call in the same turn is refused.",
 		promptSnippet:
-			"Manage the named crew: hire, assign, steer, retire, review, roster, items, handoff, adopt (foreman mode).",
+			"Manage the named crew: hire, assign, widen, steer, retire, review, roster, items, handoff, adopt (foreman mode).",
 		promptGuidelines: [
 			"Use fleet for every crew action; fleet reviews never spawn a fresh worker and fleet decides warm reuse itself.",
 			"A crew crosses sessions only through fleet handoff (publish) then fleet adopt (take over) — adopt refuses while the predecessor session is alive.",
+			"A worker's claim grows only through widen, naming the requestId of its own supervisor request: an approval with no request behind it does not exist.",
 		],
-		// ONE flat object serves all nine actions, so it declares no `required` name: a
+		// ONE flat object serves every action, so it declares no `required` name: a
 		// required field here would also reject the five legitimate name-less calls —
 		// roster, items, handoff, adopt, and review, whose reviewer the tool resolves when
 		// none is named. hire's own requirement is the first check in its branch, where a
@@ -1759,7 +1866,19 @@ export default function (pi: ExtensionAPI): void {
 				owns: Type.Optional(
 					Type.Array(Type.String(), {
 						description:
-							"Files or globs this task will WRITE — list every path the brief tells the worker to write, its report file included, or the write is refused and the report never lands. Overlap with a live claim is refused. The claim set is FIXED AT HIRE: a steer cannot widen it, and assign is refused while the worker is live — a lane that turns out to need another file gets a second worker.",
+							"Files or globs this task will WRITE — list every path the brief tells the worker to write, its report file included, or the write is refused and the report never lands. Overlap with a live claim is refused. On hire and assign the claim is what the task declared; a live worker's claim is extended only by widen, against the supervisor request that asked for it, and never by steer.",
+					}),
+				),
+				reason: Type.Optional(
+					Type.String({
+						description:
+							"widen only — what the worker discovered mid-task and why the paths it needs belong to the work. Required: this is what the record keeps about the extension.",
+					}),
+				),
+				requestId: Type.Optional(
+					Type.String({
+						description:
+							"widen only — the id of the worker's supervisor request that asked for this decision (the requestId in the replyHint you answered). Required: the request on that run's own channel is the proof the approval exists.",
 					}),
 				),
 				exclusive: Type.Optional(
@@ -1856,7 +1975,9 @@ export default function (pi: ExtensionAPI): void {
 									? argText(args, "op")
 									: action === "adopt"
 										? (argText(args, "from") ?? "current")
-										: undefined;
+										: action === "widen"
+											? argText(args, "reason")
+											: undefined;
 				const parts: HeaderPart[] = [["accent", ` ${action}`]];
 				if (worker) parts.push(["accent", ` ${worker}`]);
 				if (detail) parts.push(["muted", " — "], ["dim", clip(detail)]);
