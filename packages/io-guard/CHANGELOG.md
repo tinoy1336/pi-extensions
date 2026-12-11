@@ -1,3 +1,15 @@
+## [0.3.1](https://github.com/tinoy1336/pi-extensions/compare/io-guard-v0.3.0...io-guard-v0.3.1) (2026-12-11)
+
+### Bug Fixes
+
+* **io-guard:** check the paths a worker stages against its claim ([8b75ae5](https://github.com/tinoy1336/pi-extensions/commit/8b75ae5360899583ee4e98601f83abdca218f503))
+
+## [0.3.1](https://github.com/tinoy1336/pi-extensions/compare/io-guard-v0.3.0...io-guard-v0.3.1) (2026-12-11)
+
+### Bug Fixes
+
+* **io-guard:** check the paths a worker stages against its claim ([8b75ae5](https://github.com/tinoy1336/pi-extensions/commit/8b75ae5360899583ee4e98601f83abdca218f503))
+
 ## [0.3.0](https://github.com/tinoy1336/pi-extensions/compare/io-guard-v0.2.0...io-guard-v0.3.0) (2026-12-11)
 
 ### Features
