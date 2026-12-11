@@ -160,6 +160,15 @@ exact commit CI verified, and releases in `RELEASE_ORDER`, dependencies first. T
 mandatory: a dependent's install resolves its dependencies from the registry, so a
 dependent published before its dependency cannot be installed at all.
 
+`main` is release-managed: automation tags and publishes it, so `main` is only ever
+fast-forwarded and is never rebased or force-pushed. A rewritten head breaks the release
+mid-way, because the branch and the tag travel in the same step: on a rebased head the
+release computed `0.3.1`, pushed its commit, and then had its tag refused with
+`! [remote rejected] io-guard-v0.3.1 -> io-guard-v0.3.1 (missing necessary objects)`,
+leaving the branch claiming a version that was never published and no tag naming it on the
+remote. Fix local history with a new commit on top, never by rewinding a branch that
+automation owns.
+
 Guards worth knowing before touching the flow:
 
 - `scripts/release-relevant.sh <pkg>` skips a package when no commit since its own tag
