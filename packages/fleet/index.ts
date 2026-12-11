@@ -41,6 +41,7 @@ import {
 	normalizeOwns,
 	notANameMessage,
 	openBoardRowsMessage,
+	resumeClaim,
 	retireDisposition,
 	reviewEligible,
 	runProvablyGone,
@@ -1618,8 +1619,14 @@ export default function (pi: ExtensionAPI): void {
 					`${w.name} idle ${human(verdict.measuredMs)} — outside the reuse window; its context is no longer warm. Hire a new worker for this scope, or retire ${w.name}.`,
 				);
 			// Publish the scope this task will actually use, before the resume, so the
-			// worker's guard checks against the new claim rather than a stale one.
-			syncClaim(session, w.name, w.scope, decl.owns, decl.exclusive);
+			// worker's guard checks against the new claim rather than a stale one. A
+			// follow-up that names no paths CARRIES the claim the worker still holds:
+			// the guard reads the record on every write, so rebuilding it from an empty
+			// declaration would refuse the resumed run's every write, its report
+			// included, and the run could only report the refusal.
+			const carried = resumeClaim(readClaim(ioRoot(), w.name), decl, w.name);
+			if ("error" in carried) return refuse(action, carried.error);
+			syncClaim(session, w.name, w.scope, carried.owns, carried.exclusive);
 			// The RPC resume contract (pi-subagents/src/extension/rpc.ts:543) requires a
 			// non-empty `message`; `task` is not a resume parameter. The label names the
 			// resumed run from the worker record the roster already holds, so a resume
@@ -1673,8 +1680,8 @@ export default function (pi: ExtensionAPI): void {
 			}
 			w.state = "live";
 			w.notResumableReason = null;
-			w.owns = decl.owns;
-			w.exclusive = decl.exclusive;
+			w.owns = carried.owns;
+			w.exclusive = carried.exclusive;
 			w.exclusiveDeclared = true;
 			w.lastActivityAt = Date.now();
 			roster.save(r);

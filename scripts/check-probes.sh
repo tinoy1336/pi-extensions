@@ -75,6 +75,7 @@ PROBES=(
 	packages/ext-lib/src/neighbour.probe.ts
 	packages/ext-lib/src/system-prompt.probe.ts
 	packages/ext-lib/src/tool-header.probe.ts
+	packages/fleet/resume.probe.ts
 	packages/fleet/retire.probe.ts
 	packages/focus-gate/index.probe.ts
 	packages/focus-state/focus-state.probe.ts

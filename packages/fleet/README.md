@@ -67,6 +67,17 @@ ownership the foreman had withdrawn while leaving the worker's guard reading a c
 longer holds. The refusal is therefore part of the extension, not a courtesy: a widening
 never restores a reclaimed claim, and a reclaim stays the one thing that ends an ownership.
 
+**A resume carries the claim it left.** An `assign` to a finished worker resumes that
+worker, and the follow-up's declaration may only speak for the paths it names: a task that
+names none keeps the `owns` and `exclusive` the claim record already holds. The guard reads
+that record on every write, so a record rebuilt from an empty declaration refuses the
+resumed run's every write, its own report included, and the run can do nothing but report
+the refusal. The generation stays the record's own, so a reclaim still ends an ownership
+rather than being undone by a resume. What the dispatcher cannot trust refuses the resume:
+a reclaimed claim is never restored, and a task naming no paths against a record with
+nothing to carry is refused with the declaration to pass, because starting a run that
+cannot write is the same failure one step later.
+
 ## Works better with
 
 | Neighbour | You gain | You lose without it | Install |

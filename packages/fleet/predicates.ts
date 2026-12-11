@@ -89,6 +89,53 @@ export function normalizeExclusive(
 	return normalizeNoClaimField("exclusive", v);
 }
 
+/** The claim record a resume reads, as the dispatcher needs it. */
+export interface HeldClaim {
+	owns: string[];
+	exclusive: string[];
+	generation: number;
+	reclaimedAt?: number;
+}
+
+export interface ResumeClaim {
+	owns: string[];
+	exclusive: string[];
+	/** true when the paths came from the claim the worker still holds, because the
+	 *  follow-up declared none */
+	carried: boolean;
+}
+
+/**
+ * The claim a RESUMED run runs under. A resume carries the worker's context and its
+ * scope, so the follow-up's declaration may only ADD to what the record holds: an
+ * assign that rebuilt the claim from a task naming no paths would hand the resumed
+ * run an empty scope, and the guard would refuse every write of that run, its own
+ * report included, with nothing in the reply saying why.
+ *
+ * A record the dispatcher cannot trust refuses the resume instead. A reclaimed claim
+ * is the case that matters: `writeClaim` rebuilds the record and so drops the
+ * reclaimed marker, which would revive ownership the foreman withdrew. A record with
+ * nothing to carry and a task that declares nothing is refused too, because starting
+ * a run that cannot write is the same failure one step later.
+ */
+export function resumeClaim(
+	prev: HeldClaim | null,
+	decl: { owns: string[]; exclusive: string[] },
+	name: string,
+): ResumeClaim | { error: string } {
+	if (prev?.reclaimedAt)
+		return {
+			error: `refused: ${name}'s claim record is RECLAIMED (generation ${prev.generation}) — a resume would restore ownership the foreman withdrew. Hire a replacement under a new name, or widen the claim of the worker that holds that scope now.`,
+		};
+	const owns = decl.owns.length > 0 ? decl.owns : (prev?.owns ?? []);
+	const exclusive = decl.exclusive.length > 0 ? decl.exclusive : (prev?.exclusive ?? []);
+	if (owns.length === 0 && exclusive.length === 0)
+		return {
+			error: `refused: ${name} declares no paths and carries no claim to restore, so the resumed run could write nothing — not even its own report. Pass owns:[...] naming every file this task writes, including the report.`,
+		};
+	return { owns, exclusive, carried: decl.owns.length === 0 && (prev?.owns.length ?? 0) > 0 };
+}
+
 export function clampTimeout(ms: number | undefined): string | null {
 	if (ms === undefined) return null;
 	if (!Number.isFinite(ms)) return "timeoutMs must be a number.";
