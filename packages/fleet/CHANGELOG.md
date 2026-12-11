@@ -1,3 +1,13 @@
+## [0.5.0](https://github.com/tinoy1336/pi-extensions/compare/fleet-v0.4.0...fleet-v0.5.0) (2026-12-11)
+
+### Features
+
+* **fleet:** widen a live worker's claim on a supervisor approval ([7d88dd2](https://github.com/tinoy1336/pi-extensions/commit/7d88dd26c76ea35f78c6813e1efd388f1320cbbb))
+
+### Bug Fixes
+
+* **fleet:** await the board's warm-up before reading it ([6d4babc](https://github.com/tinoy1336/pi-extensions/commit/6d4babc50ee39ca7ae3df4aa7956b8a75cadbe13))
+
 ## [0.4.0](https://github.com/tinoy1336/pi-extensions/compare/fleet-v0.3.0...fleet-v0.4.0) (2026-09-26)
 
 ### Features
