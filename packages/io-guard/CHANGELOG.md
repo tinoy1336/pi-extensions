@@ -1,3 +1,9 @@
+## [0.3.0](https://github.com/tinoy1336/pi-extensions/compare/io-guard-v0.2.0...io-guard-v0.3.0) (2026-12-11)
+
+### Features
+
+* **fleet:** widen a live worker's claim on a supervisor approval ([7d88dd2](https://github.com/tinoy1336/pi-extensions/commit/7d88dd26c76ea35f78c6813e1efd388f1320cbbb))
+
 ## [0.2.0](https://github.com/tinoy1336/pi-extensions/compare/io-guard-v0.1.0...io-guard-v0.2.0) (2026-09-26)
 
 ### Features
