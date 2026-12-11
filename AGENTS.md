@@ -52,7 +52,7 @@ verdict of its own: a run that exits `0` having graded nothing is `MATRIX VACUOU
 
 ## The check surfaces
 
-`scripts/check-probes.sh` holds the list of 28 probes and runs each with
+`scripts/check-probes.sh` holds the list of 30 probes and runs each with
 `node --experimental-strip-types` under `timeout` with `PROBE_TIMEOUT` (default 120
 seconds). The header checks `node` (>= 22.6), `timeout`, and the listed probes, then runs
 the list in order. A probe:
