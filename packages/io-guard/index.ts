@@ -16,8 +16,15 @@
  * A write refused because the lock is held is PARKED, not dropped: the proposal
  * and the version it was based on are stored, and the holder's release merges it.
  *
+ * The index gets the same treatment, because a staged path is a write the write hook
+ * never sees: `git add`, `git stage`, `git commit <paths>` and `git rm --cached` are
+ * checked against the same claim, with the same refusal and the same escape route.
+ * A verb that names no path (a bare `git commit`, `git commit -a`) and every
+ * read-only verb are untouched.
+ *
  * Every refusal fails CLOSED. An unreadable claim, an untrusted or missing
- * version record, a guard error: all refuse rather than allow.
+ * version record, an unresolvable pathspec, a guard error: all refuse rather than
+ * allow.
  */
 import { spawnSync } from "node:child_process";
 import {
@@ -60,6 +67,7 @@ import {
 	wasTruncated,
 } from "./predicates.ts";
 import { reap } from "./reap.ts";
+import { type StageRequest, stagedPaths } from "./staging.ts";
 import {
 	captureForVersion,
 	readBody,
@@ -77,6 +85,22 @@ type ToolResult = { block?: boolean; reason?: string };
 
 function refuse(reason: string): ToolResult {
 	return { block: true, reason };
+}
+
+/** The one route that extends a scope. Shared by the write refusal and the staging
+ *  refusal so a worker reads the same sentence at either door. */
+const CLAIM_ESCAPE =
+	"A path the work really needs is extended only by the foreman, through the supervisor channel: ask it with contact_supervisor, and it widens the claim with fleet widen, naming that request's id. Never retry the write and never route around it.";
+
+/** The refusal for a path outside the claim, and the reason it names the index: a
+ *  staged path is committed under whoever runs the commit, not under the worker that
+ *  wrote it. */
+function outsideClaim(worker: string, claim: string[], request: StageRequest): string {
+	const owns = claim.join(", ") || "none";
+	if (request.path === null) {
+		return `refused: the pathspec '${request.pathspec}' in \`git ${request.verb}\` cannot be resolved to a path, so staging it cannot be checked. Name the paths literally. ${CLAIM_ESCAPE}`;
+	}
+	return `refused: ${request.path} is outside ${worker}'s claim (${owns}), so \`git ${request.verb}\` is refused: staging it would carry another worker's path into the index under this run. ${CLAIM_ESCAPE}`;
 }
 
 /** Apply an edit's anchors to the current content, refusing anything ambiguous. */
@@ -264,7 +288,7 @@ export default function (pi: ExtensionAPI): void {
 				!isAlwaysAllowed(path, me.worker, homedir(), join(IO_ROOT, "tmp", me.worker))
 			) {
 				return refuse(
-					`refused: ${path} is outside ${me.worker}'s claim (${claim.owns.join(", ") || "none"}). A path the work really needs is extended only by the foreman, through the supervisor channel: ask it with contact_supervisor, and it widens the claim with fleet widen, naming that request's id. Never retry the write and never route around it.`,
+					`refused: ${path} is outside ${me.worker}'s claim (${claim.owns.join(", ") || "none"}). ${CLAIM_ESCAPE}`,
 				);
 			}
 
@@ -383,6 +407,65 @@ export default function (pi: ExtensionAPI): void {
 			return;
 		} catch {
 			return;
+		}
+	});
+
+	// ── staging side: the paths a git verb names to the index ────────────────
+	// A staged path is committed under whoever runs the commit, not under the worker
+	// that wrote it, so an out-of-claim stage is refused exactly as an out-of-claim
+	// write is. Reads the record and the pinned generation the write path uses, so a
+	// reclaimed claim stops staging too.
+	pi.on("tool_call", (event: unknown) => {
+		try {
+			const ev = event as { toolName?: string; input?: { command?: unknown } };
+			if (ev.toolName !== "bash") return;
+			const command = typeof ev.input?.command === "string" ? (ev.input.command as string) : "";
+			if (!command) return;
+			const staged = stagedPaths(command, process.cwd());
+			if (staged.length === 0) return;
+			const me = identity.get();
+			if (!me) {
+				if (envSaysCrew) {
+					return refuse(
+						`refused: this process carries crew worker '${envBinding?.worker}'s binding but does not own that identity (another process does), so the guard cannot check this staging command. Do not work around it — report to the foreman.`,
+					);
+				}
+				return; // not a crew worker at all: not this guard's business
+			}
+			const claim = readClaim(IO_ROOT, me.worker);
+			if (!claim) {
+				return refuse(
+					`refused: no claim record for '${me.worker}' — staging is checked against it, so this command cannot be authorised.`,
+				);
+			}
+			if (pinnedGeneration === null) pinnedGeneration = claim.generation;
+			else if (claim.generation !== pinnedGeneration) {
+				return refuse(
+					`refused: ${me.worker}'s claim was RECLAIMED (generation ${pinnedGeneration} → ${claim.generation}) — this process no longer owns that scope. Stop and report to the foreman.`,
+				);
+			}
+			const globs = absoluteGlobs(claim.owns, process.cwd());
+			for (const request of staged) {
+				if (
+					request.path !== null &&
+					(pathInScope(request.path, globs) ||
+						isAlwaysAllowed(request.path, me.worker, homedir(), join(IO_ROOT, "tmp", me.worker)))
+				)
+					continue;
+				hookLog("io-guard", "stage-refused", {
+					worker: me.worker,
+					verb: request.verb,
+					pathspec: request.pathspec.slice(0, 200),
+					resolved: request.path,
+				});
+				return refuse(outsideClaim(me.worker, claim.owns, request));
+			}
+			return;
+		} catch (e) {
+			// Fail closed, as every other refusal here does.
+			return refuse(
+				`refused: the io guard could not verify this staging command (${String(e).slice(0, 120)}) — reporting rather than staging.`,
+			);
 		}
 	});
 

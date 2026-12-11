@@ -79,6 +79,7 @@ const EXPECTED_FILES = {
 		"pend.ts",
 		"predicates.ts",
 		"reap.ts",
+		"staging.ts",
 		"versions.ts",
 	],
 	"@tinoy/pi-build": ["LICENSE", "README.md", "index.ts", "package.json"],

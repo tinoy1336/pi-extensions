@@ -80,6 +80,7 @@ PROBES=(
 	packages/focus-state/focus-state.probe.ts
 	packages/image-read/index.probe.ts
 	packages/io-guard/identity.probe.ts
+	packages/io-guard/staging.probe.ts
 	packages/ipc/handshake.probe.ts
 	packages/ipc/tool-text.probe.ts
 	packages/nf/index.probe.ts

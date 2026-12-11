@@ -25,6 +25,7 @@
 		"pend.ts",
 		"predicates.ts",
 		"reap.ts",
+		"staging.ts",
 		"versions.ts",
 		"README.md",
 		"LICENSE"
