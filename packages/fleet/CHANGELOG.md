@@ -1,3 +1,9 @@
+## [0.5.1](https://github.com/tinoy1336/pi-extensions/compare/fleet-v0.5.0...fleet-v0.5.1) (2026-12-11)
+
+### Bug Fixes
+
+* **fleet:** carry a worker's claim through a resume ([e590b14](https://github.com/tinoy1336/pi-extensions/commit/e590b1429062f56448afed512132b66d5d2c351c))
+
 ## [0.5.0](https://github.com/tinoy1336/pi-extensions/compare/fleet-v0.4.0...fleet-v0.5.0) (2026-12-11)
 
 ### Features
