@@ -15,11 +15,11 @@ pi install npm:@tinoy/pi-sudo-approve
 
 ## What it needs at call time
 
-The desktop approval window (`promptd`) for the primary path, else the TUI/yad fallback; the refusal names which one is missing first. The window is reached through the request router the environment names: `SUDO_APPROVE_ROUTE` when it carries the router's own path, else `TINSHELL_HOME` joined with `common/shell/tinshell-route.sh` inside that checkout. A machine that sets neither gets the refusal by name, never an approval through the fallback.
+The desktop approval window (`promptd`) for the primary path, else the TUI/yad fallback; the refusal names which one is missing first. The window is reached through the v2 request router the environment names: `SUDO_APPROVE_ROUTE` when it carries the router's own path, else `TINSHELL_HOME` joined with `scripts/tinshell-route` inside that checkout. The router's route map chooses the live instance hosting promptd (`shell` first, a development instance second). A machine that sets neither gets the refusal by name, never an approval through the fallback.
 
 ## Deploying it
 
-The file pi loads at `~/.pi/agent/extensions/sudo-approve.ts` is not this package and carries its own router resolution. A deploy that replaces it with this package's version must also put `SUDO_APPROVE_ROUTE` (or `TINSHELL_HOME`) in the session environment at the same time, or the primary approval path refuses by name instead of drawing a dialog.
+This package is installed under `~/.pi/agent/npm/node_modules/@tinoy/pi-sudo-approve/index.ts` and loaded through `packages` in settings. A deploy must also put `SUDO_APPROVE_ROUTE` at the v2 router (`~/.local/bin/tinshell-route`) or `TINSHELL_HOME` at the checkout whose `scripts/tinshell-route` is the router, or the primary approval path refuses by name instead of drawing a dialog.
 
 ## Registers
 
@@ -27,12 +27,10 @@ The file pi loads at `~/.pi/agent/extensions/sudo-approve.ts` is not this packag
 
 ## Checks
 
-No executable probe covers this package. Its decision surface is the approval path itself, and
-every branch of it leaves the process: the desktop window (or the yad/TUI fallback), the request
-router it reaches through `SUDO_APPROVE_ROUTE`/`TINSHELL_HOME`, and the password file `sudo` reads.
-A probe would therefore need a live approval window and root, so `scripts/check-probes.sh` names
-this package in its header rather than running it. What a probe would assert the day one exists: a
-batch with no window and no router refuses by name instead of approving through the fallback.
+`index.probe.ts` runs the extension against a scratch router and sudo and checks the v2 token
+argv (`promptd approve <payload-b64>`), the decoded payload and the `error: cancelled` denial
+without the TUI fallback. The live approval window, password validation and root command
+execution remain machine-bound and are named in `scripts/check-probes.sh`'s header.
 
 ## Caveats
 

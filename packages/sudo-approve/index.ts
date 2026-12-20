@@ -4,8 +4,8 @@
  * Registers the sudo_approve tool. The agent passes one or more commands with
  * per-command and/or collective justifications. Approval flow, in order:
  *
- * 1. PRIMARY — the desktop approval window (promptd, owned on the session bus as
- *    `io.Astal.<instance>`): one centred window shows the command list +
+ * 1. PRIMARY — the desktop approval window (promptd, reached through the v2
+ *    token-based `tinshell-route` CLI): one centred window shows the command list +
  *    justifications + a masked password field. The password is
  *    validated INSIDE promptd (`sudo -S -v`, window stays open on wrong
  *    attempts, red text until edited, max 3); on success promptd writes it to
@@ -23,14 +23,16 @@
  * arrives exactly like a transport failure did and IS the denial, and any other
  * `error:` is that path's own failure, recorded as one.
  *
- * Where promptd is reached: the request router this extension invokes (a
- * `tinshell-route`-style command that forwards `promptd <cmd>` to the live instance
- * hosting the window) is resolved from the environment — `SUDO_APPROVE_ROUTE` for
- * the router's own path, else `TINSHELL_HOME` for the checkout that holds it
- * (`common/shell/tinshell-route.sh`). Neither set refuses by name rather than
- * approving through the fallback: a path guessed from a home directory is a promise
- * about where a checkout sits, and this package has none to make.
- * `SUDO_APPROVE_INSTANCES` overrides the probed instance list.
+ * Where promptd is reached: the v2 request router this extension invokes (a
+ * `tinshell-route` command that forwards `promptd approve <payload-b64>` to the live
+ * instance hosting the window) is resolved from the environment —
+ * `SUDO_APPROVE_ROUTE` for the router's own path, else `TINSHELL_HOME` for the
+ * checkout that holds it (`scripts/tinshell-route`). Neither set refuses by name
+ * rather than approving through the fallback: a path guessed from a home
+ * directory is a promise about where a checkout sits, and this package has none
+ * to make. The router's route map chooses the hosting instance (`shell` first,
+ * a development instance second), so the extension probes the router rather
+ * than a D-Bus name.
  *
  * Every attempt (approve/deny/result) is appended as JSONL to
  * ~/.local/share/sudo-approve/audit.log.
@@ -40,9 +42,9 @@
  */
 
 import { execFile, spawn } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, unlinkSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, unlinkSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import type { AgentToolUpdateCallback, ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { argText, clip, type HeaderPart, safeToolHeader } from "@tinoy/pi-ext-lib";
 import { Type } from "typebox";
@@ -101,7 +103,7 @@ function resolveRouterPath(): string {
 	const explicit = process.env.SUDO_APPROVE_ROUTE?.trim();
 	if (explicit && explicit !== "") return explicit;
 	const checkout = process.env.TINSHELL_HOME?.trim();
-	return checkout && checkout !== "" ? join(checkout, "common", "shell", "tinshell-route.sh") : "";
+	return checkout && checkout !== "" ? join(checkout, "scripts", "tinshell-route") : "";
 }
 
 const ROUTER_PATH = resolveRouterPath();
@@ -120,81 +122,30 @@ function routerMissingRefusal(): string | null {
 	);
 }
 
-/** Instances that may host promptd, route-map.conf order (production first).
- *  SUDO_APPROVE_INSTANCES overrides (tests only — never probe real shells). The
- *  map is read beside the router itself, so the two cannot disagree about where
- *  the tree keeps it. */
-function promptdInstances(): string[] {
-	if (process.env.SUDO_APPROVE_INSTANCES) {
-		return process.env.SUDO_APPROVE_INSTANCES.split(",").filter(Boolean);
-	}
-	try {
-		const map = readFileSync(join(dirname(ROUTER_PATH), "route-map.conf"), "utf8");
-		for (const line of map.split("\n")) {
-			const m = /^promptd=([\w,-]+)\s*$/.exec(line);
-			if (m) return m[1].split(",").filter(Boolean);
-		}
-	} catch {
-		// Missing map → fall back to the documented default order.
-	}
-	return ["shell", "promptd"];
-}
-
-/** Bus-name ownership check — `busctl --user status <name>` exits 0 iff
- *  owned. Bounded at 2s; a vanished name is the fast death signal. */
-function busOwned(name: string): Promise<boolean> {
-	return new Promise((resolve) => {
-		let settled = false;
-		const finish = (v: boolean): void => {
-			if (!settled) {
-				settled = true;
-				resolve(v);
-			}
-		};
-		const timer = setTimeout(() => finish(false), 2000);
-		execFile("busctl", ["--user", "status", name], (err) => {
-			clearTimeout(timer);
-			finish(!err);
-		});
-	});
-}
-
-/** Servable probe — the same empty-request check the router itself uses: a
- *  healthy instance answers instantly with its command namespaces. Catches the
- *  alive-but-frozen case (bus owned, mainloop wedged) that bus ownership alone
- *  cannot see. */
-function probeServable(instances: string[], timeoutMs: number): Promise<boolean> {
+/** Servable probe through the router's no-start path: exit 0 and `pong` mean a
+ *  live instance serving the promptd namespace answered. `--no-start` never
+ *  cold-starts a host; the timeout bounds a frozen instance. */
+function probeServable(timeoutMs: number): Promise<boolean> {
 	return new Promise((resolve) => {
 		let done = false;
-		let remaining = instances.length;
 		const finish = (v: boolean): void => {
 			if (!done) {
 				done = true;
 				resolve(v);
 			}
 		};
-		if (remaining === 0) {
+		const child = execFile(ROUTER_PATH, ["--no-start", "promptd", "ping"], (err, stdout) => {
+			finish(!err && stdout.trim() === "pong");
+		});
+		const timer = setTimeout(() => {
+			try {
+				child.kill("SIGKILL");
+			} catch {
+				// Already gone.
+			}
 			finish(false);
-			return;
-		}
-		for (const inst of instances) {
-			const child = execFile("ags", ["-i", inst, "request", ""], (err, stdout) => {
-				if (done) return;
-				if (!err && stdout.split(/\s+/).includes("promptd")) {
-					finish(true);
-				} else if (--remaining === 0) {
-					finish(false);
-				}
-			});
-			const timer = setTimeout(() => {
-				try {
-					child.kill("SIGKILL");
-				} catch {
-					// Already gone.
-				}
-			}, timeoutMs);
-			child.on("close", () => clearTimeout(timer));
-		}
+		}, timeoutMs);
+		child.on("close", () => clearTimeout(timer));
 	});
 }
 
@@ -205,21 +156,19 @@ const PROBE_INTERVAL_MS = 3000;
 const PROBE_TIMEOUT_MS = 2500;
 const MAX_FAILED_ROUNDS = 3;
 
-/** Run the router as `promptd <cmd>`; resolves with stdout ("" on failure).
+/** Run the router as `promptd <cmd> <payload>`; resolves with stdout ("" on failure).
  *
  *  NO timeout while the host is alive and answering — the prompt window
  *  stays open until it is answered.
  *
- *  MID-WAIT DEATH DETECTION: while waiting, bus ownership of
- *  a hosting instance + the servable probe run every PROBE_INTERVAL_MS.
- *  If the owning bus name vanishes, or the probe fails MAX_FAILED_ROUNDS
- *  consecutive times after the channel was once servable, the channel is
- *  declared dead: the child is killed and the reply is "error:
- *  channel-dead" — the call site hard-rejects instead of falling back (a
- *  frozen host also can't serve the fallback path, and an agent must
- *  re-issue rather than hang). A child exit with no reply after the
- *  channel was servable resolves "error: channel-dead" too; a child error
- *  while never servable keeps the invocation-failure semantics ("") that
+ *  MID-WAIT DEATH DETECTION: the router's no-start `promptd ping` probe runs
+ *  every PROBE_INTERVAL_MS. If it fails MAX_FAILED_ROUNDS consecutive times
+ *  after the channel was once servable, the channel is declared dead: the child
+ *  is killed and the reply is "error: channel-dead" — the call site hard-rejects
+ *  instead of falling back (a frozen host also can't serve the fallback path,
+ *  and an agent must re-issue rather than hang). A child exit with no reply
+ *  after the channel was servable resolves "error: channel-dead" too; a child
+ *  error while never servable keeps the invocation-failure semantics ("") that
  *  trigger the TUI fallback. On agent abort the child is killed and the
  *  reply is "error: aborted".
  *
@@ -228,7 +177,11 @@ const MAX_FAILED_ROUNDS = 3;
  *  the reply's first line starts with `error:`, which is the normal shape of
  *  `error: cancelled`, so the exit status alone cannot tell a denial from a
  *  dead host. A reply is the answer; classifying it belongs to the call site. */
-export function promptdRequest(cmd: string, signal: AbortSignal | undefined): Promise<string> {
+export function promptdRequest(
+	cmd: string,
+	payload: string,
+	signal: AbortSignal | undefined,
+): Promise<string> {
 	return new Promise((resolve) => {
 		const missing = routerMissingRefusal();
 		if (missing) {
@@ -240,7 +193,7 @@ export function promptdRequest(cmd: string, signal: AbortSignal | undefined): Pr
 			resolve(missing);
 			return;
 		}
-		const instances = promptdInstances();
+		const argv = ["promptd", cmd, payload];
 		let settled = false;
 		let poll: ReturnType<typeof setInterval> | null = null;
 		let roundBusy = false;
@@ -254,7 +207,7 @@ export function promptdRequest(cmd: string, signal: AbortSignal | undefined): Pr
 			resolve(value);
 		};
 
-		const child = execFile(ROUTER_PATH, ["promptd", cmd], { signal }, (err, stdout, stderr) => {
+		const child = execFile(ROUTER_PATH, argv, { signal }, (err, stdout, stderr) => {
 			if (settled) return;
 			// The reply first: a reply is the ANSWER whatever the exit status, because the
 			// router exits non-zero for an `error:` first line. Only the ABSENCE of a reply
@@ -292,18 +245,7 @@ export function promptdRequest(cmd: string, signal: AbortSignal | undefined): Pr
 			roundBusy = true;
 			void (async () => {
 				try {
-					let owned = false;
-					for (const inst of instances) {
-						if (await busOwned(`io.Astal.${inst}`)) {
-							owned = true;
-							break;
-						}
-					}
-					if (!owned) {
-						declareDead();
-						return;
-					}
-					const servable = await probeServable(instances, PROBE_TIMEOUT_MS);
+					const servable = await probeServable(PROBE_TIMEOUT_MS);
 					if (settled) return;
 					if (servable) {
 						everServable = true;
@@ -566,7 +508,7 @@ export default function (pi: ExtensionAPI): void {
 			const payload = Buffer.from(
 				JSON.stringify({ commands, justification: collective, cacheValid }),
 			).toString("base64");
-			const reply = await promptdRequest(`approve ${payload}`, signal);
+			const reply = await promptdRequest("approve", payload, signal);
 			if (reply === "error: aborted" || signal?.aborted) {
 				return {
 					content: [{ type: "text", text: "sudo_approve aborted." }],

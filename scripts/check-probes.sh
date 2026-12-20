@@ -23,10 +23,10 @@
 #
 # MACHINE-BOUND PACKAGES, which is why no probe for them is in the list: a probe for one
 # of these would have to be skipped here as well, so each is named with what it needs
-# before anyone writes it. `sudo-approve` needs a live `promptd` window and root;
-# `todo-parent` needs a live parent session and the rpiv-todo reducer. Both are reachable
-# through a recorder for the part of them that does not touch the machine — the day one of
-# them grows a probe, add it here and say in its header what it needs.
+# before anyone writes it. `todo-parent` needs a live parent session and the rpiv-todo
+# reducer. `sudo-approve` has a probe for the router argv and cancellation path against
+# a scratch router and sudo; its live approval window and root command execution remain
+# machine-bound.
 #
 # PARTS OF A PROBED PACKAGE THAT ARE STILL NOT REACHED HERE, each named with what it
 # needs: `nf`'s image branch renders a contact sheet with python3 and Pillow and the Nerd
@@ -91,6 +91,7 @@ PROBES=(
 	packages/probe/index.probe.ts
 	packages/read-staleness/index.probe.ts
 	packages/status-metrics/index.probe.ts
+	packages/sudo-approve/index.probe.ts
 	packages/tariff/tariff.probe.ts
 )
 
