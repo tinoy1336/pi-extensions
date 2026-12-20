@@ -11,7 +11,8 @@
  * Cases: `segments` (the split the gate iterates), the R1 file-read family and its
  * exemptions, the grep/rg branch (listing mode, content-free output, stdin, an
  * explicit path, recursion, a restricting stage versus a reshaping one, globs), the
- * R2 build family and the two exemptions that keep its output out of the context,
+ * R2 build family (including the v2 build-all script) and the exemptions that keep
+ * its output out of the context, the v2 route/status/edit commands that must pass,
  * the wrapper prefix handling, the capability-dependent wording, the RAW-INPUT
  * invocation match with its marker, and `callTexts` for every tool that can reach
  * the binary.
@@ -157,6 +158,78 @@ check(
 	"sudo with its own options is unclassifiable and passes",
 	rule("sudo -u user cat file") === "allowed",
 	rule("sudo -u user cat file"),
+);
+check(
+	"the v2 build script is blocked",
+	rule("scripts/build-all.sh") === "R2",
+	rule("scripts/build-all.sh"),
+);
+check(
+	"the v2 build script with an absolute path is blocked",
+	rule("/home/tinoy/dev/tinshell-rs/scripts/build-all.sh --quiet") === "R2",
+	rule("/home/tinoy/dev/tinshell-rs/scripts/build-all.sh --quiet"),
+);
+check(
+	"the v2 build script dry run passes",
+	rule("scripts/build-all.sh --dry-run") === "allowed",
+	rule("scripts/build-all.sh --dry-run"),
+);
+check(
+	"the v2 build script help passes",
+	rule("scripts/build-all.sh --help") === "allowed",
+	rule("scripts/build-all.sh --help"),
+);
+check(
+	"legacy ags bundle stays blocked",
+	rule("ags bundle --help") === "R2",
+	rule("ags bundle --help"),
+);
+
+console.log("v2 tinshell route, status and edit commands pass");
+check(
+	"a route ping passes",
+	rule("tinshell-route --no-start dock ping") === "allowed",
+	rule("tinshell-route --no-start dock ping"),
+);
+check(
+	"a route promptd ping passes",
+	rule("tinshell-route --no-start promptd ping") === "allowed",
+	rule("tinshell-route --no-start promptd ping"),
+);
+check(
+	"a route config get passes",
+	rule("tinshell-route dock config get layout.pillHeight") === "allowed",
+	rule("tinshell-route dock config get layout.pillHeight"),
+);
+check(
+	"a route config set passes",
+	rule("tinshell-route dock config set layout.pillHeight 44") === "allowed",
+	rule("tinshell-route dock config set layout.pillHeight 44"),
+);
+check(
+	"a route launcher toggle passes (focus-gate owns launcher gating)",
+	rule("tinshell-route launcher toggle") === "allowed",
+	rule("tinshell-route launcher toggle"),
+);
+check(
+	"a host status call passes",
+	rule("tinshell-host status") === "allowed",
+	rule("tinshell-host status"),
+);
+check(
+	"a host warm call passes",
+	rule("tinshell-host warm --set shell") === "allowed",
+	rule("tinshell-host warm --set shell"),
+);
+check(
+	"a mode status call passes",
+	rule("tinshell-mode status") === "allowed",
+	rule("tinshell-mode status"),
+);
+check(
+	"a mode island switch passes command-guard",
+	rule("tinshell-mode island dock") === "allowed",
+	rule("tinshell-mode island dock"),
 );
 
 console.log("the wording follows the calling session's own tools");

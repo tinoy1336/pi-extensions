@@ -25,11 +25,12 @@
  *   - truncation-only pipelines:    cat X | head -120 (no transforming stage)
  *     → "use read (offset/limit)"
  *   - raw build/checker output:     tsc / makepkg / npm run|test|build /
- *     ags bundle / go build / cargo build / make — blocked ONLY when the
- *     output is unfiltered; a pipe into a filter/limiter (grep/rg/awk/sed/
- *     head/tail with a pattern or count, `| wc -l`) or a redirect into a
- *     /tmp log passes → "filter it, log it under /tmp", plus "or use the
- *     build tool" only when that tool is in the session's menu
+ *     ags bundle (legacy) / scripts/build-all.sh / go build / cargo build /
+ *     make — blocked ONLY when the output is unfiltered; a pipe into a
+ *     filter/limiter (grep/rg/awk/sed/head/tail with a pattern or count,
+ *     `| wc -l`) or a redirect into a /tmp log passes → "filter it, log it
+ *     under /tmp", plus "or use the build tool" only when that tool is in the
+ *     session's menu. `scripts/build-all.sh --dry-run` and `--help` pass.
  *
  * Conservative by design (false positives are worse than misses):
  *   - a pipeline whose later stages TRANSFORM (grep, awk, jq, sort, uniq, cut,
@@ -68,6 +69,10 @@ const BUILD_PAIRS: Record<string, RegExp> = {
 	cargo: /^(build|check|test|clippy)$/,
 	make: /^(.*)$/,
 };
+
+// The v2 workspace build script is matched by path because callers invoke it as
+// `scripts/build-all.sh` or an absolute path. Read-only flags pass.
+const BUILD_SCRIPT = /(?:^|\/)build-all\.sh$/;
 
 // pipeline stages after the first that count as sanctioned extraction
 const TRANSFORM = new Set([
@@ -323,6 +328,11 @@ export function inspect(seg: string, caps?: GuardCaps): string | null {
 	// R2: raw build/checker output — a bare invocation dumps everything; a
 	// pipeline into a filter/limiter (or a redirect into /tmp) passes.
 	if (!filtersOutput(seg)) {
+		if (
+			BUILD_SCRIPT.test(cmd) &&
+			!rest.some((a) => a === "--dry-run" || a === "--help" || a === "-h")
+		)
+			return R2_REASON(caps);
 		if (BUILD_FIRST.has(cmd)) return R2_REASON(caps);
 		if (BUILD_PAIRS[cmd]) {
 			const re = BUILD_PAIRS[cmd];
