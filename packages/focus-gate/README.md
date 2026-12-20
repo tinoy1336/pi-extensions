@@ -15,7 +15,7 @@ pi install npm:@tinoy/pi-focus-gate
 
 ## What it needs at call time
 
-`$XDG_RUNTIME_DIR` for the state file and the per-session ledgers; the rule table names AGS, Hyprland, `grim` and the `inject` wrapper, and each refusal names the tool it refused.
+`$XDG_RUNTIME_DIR` for the state file and the per-session ledgers; the rule table names AGS, Hyprland, `grim`, the `inject` wrapper and the v2 tinshell launcher and screengrab routes, and each refusal names the tool it refused. Read-only tinshell route and status commands pass through.
 
 ## Registers
 

@@ -194,6 +194,20 @@ const BASH_PATTERNS: GatePattern[] = [
 	{ re: /\bags\s+run\b/i, label: "AGS: app spawn (ags run)" },
 	{ re: /\bags(-route)?\.sh\b.*\b(open|toggle)\b/i, label: "AGS: app open/toggle" },
 	{ re: /ags\s+-i\s+\S+\s+request\s+".*\b(open|toggle)\b/i, label: "AGS: app open/toggle" },
+	// v2 tinshell actions. The router accepts flags (`--no-start`, `--map`) and
+	// absolute paths; the app token and its subcommand are what identify the action.
+	{
+		re: /\btinshell-route(?:\.sh)?\b[^;&|\n]*\s+launcher\s+(?:toggle|show|emoji)(?![\w-])/i,
+		label: "tinshell launcher: launcher open/toggle (tinshell-route launcher toggle|show|emoji)",
+	},
+	{
+		re: /\btinshell-ensure-screengrab(?:\.sh)?\b|\bensure-screengrab\.sh\b/i,
+		label: "tinshell screengrab: screen capture (tinshell-ensure-screengrab)",
+	},
+	{
+		re: /\btinshell-route(?:\.sh)?\b[^;&|\n]*\s+dock\s+(?:screengrab\s+capture\b|menu\s+screengrab-(?:capture|settings)\b)/i,
+		label: "tinshell screengrab: screen capture (dock screengrab capture / menu screengrab)",
+	},
 ];
 
 function inputDigest(toolName: string, input: unknown): string {

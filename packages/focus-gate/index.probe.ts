@@ -15,9 +15,10 @@
  *
  * Cases: every pattern family the table carries (compositor state, screenshots,
  * input takeover in both its raw and wrapper forms, app spawns, terminal emulators
- * at command position, the build-only exemption), the work the gate must leave
- * alone, the three routes a gated action can arrive through besides bash, and the
- * off mode that makes the whole gate a no-op. Plus the ledger a block leaves, and
+ * at command position, the build-only exemption, v2 tinshell route launcher and
+ * screengrab actions), the work the gate must leave alone, the three routes a gated
+ * action can arrive through besides bash, and the off mode that makes the whole gate
+ * a no-op. Plus the ledger a block leaves, and
  * the toggle notice both ways: one steer for the session that ran `/focus`, one
  * for a flip another session wrote under it.
  */
@@ -167,6 +168,57 @@ await blocked(
 	{ command: "ags-route.sh open files" },
 	"AGS",
 );
+await blocked(
+	"a v2 launcher toggle through the router",
+	"bash",
+	{ command: "tinshell-route launcher toggle" },
+	"tinshell launcher",
+);
+await blocked(
+	"a v2 launcher show through the absolute router path and --no-start",
+	"bash",
+	{ command: "/home/tinoy/.local/bin/tinshell-route --no-start launcher show" },
+	"tinshell launcher",
+);
+await blocked(
+	"a v2 launcher emoji open",
+	"bash",
+	{ command: "tinshell-route --map /tmp/route-map.conf launcher emoji" },
+	"tinshell launcher",
+);
+await blocked(
+	"a v2 screengrab through the ensure wrapper",
+	"bash",
+	{ command: "/home/tinoy/.local/bin/tinshell-ensure-screengrab" },
+	"tinshell screengrab",
+);
+await blocked(
+	"a v2 region capture through the router",
+	"bash",
+	{
+		command:
+			"/home/tinoy/.local/bin/tinshell-route --no-start dock screengrab capture still select",
+	},
+	"tinshell screengrab",
+);
+await blocked(
+	"a v2 video capture through the router",
+	"bash",
+	{ command: "tinshell-route dock screengrab capture video fullscreen" },
+	"tinshell screengrab",
+);
+await blocked(
+	"a v2 screengrab capture menu through the router",
+	"bash",
+	{ command: "tinshell-route --no-start dock menu screengrab-capture" },
+	"tinshell screengrab",
+);
+await blocked(
+	"a v2 screengrab settings menu through the router",
+	"bash",
+	{ command: "tinshell-route dock menu screengrab-settings" },
+	"tinshell screengrab",
+);
 const refusal = await call("bash", { command: "grim -" });
 check(
 	"the refusal names the mode",
@@ -190,6 +242,29 @@ await allowed("a terminal named in a read-only position", "bash", {
 await allowed("a build-only bundle form", "bash", {
 	command: "AGS_BUNDLE_WARM=1 common/shell/run.sh files",
 });
+await allowed("a v2 route ping", "bash", {
+	command: "/home/tinoy/.local/bin/tinshell-route --no-start dock ping",
+});
+await allowed("a v2 promptd ping", "bash", {
+	command: "tinshell-route --no-start promptd ping",
+});
+await allowed("a v2 route config get", "bash", {
+	command: "tinshell-route dock config get layout.pillHeight",
+});
+await allowed("a v2 tablet status read", "bash", {
+	command: "tinshell-route --no-start dock tablet get",
+});
+await allowed("a v2 dock debug read", "bash", {
+	command: "tinshell-route --no-start dock debug screengrab",
+});
+await allowed("a v2 launcher debug read", "bash", {
+	command: "tinshell-route launcher emoji-debug",
+});
+await allowed("a v2 launcher hide", "bash", {
+	command: "tinshell-route launcher hide",
+});
+await allowed("a v2 host status", "bash", { command: "tinshell-host status" });
+await allowed("a v2 mode status", "bash", { command: "tinshell-mode status" });
 // A redirection is not an app name: a runner script that ends in `run.sh` and takes
 // no argument (this repository's own cost rig) must not be gated by its redirects.
 await allowed("a runner script whose redirects follow it", "bash", {
