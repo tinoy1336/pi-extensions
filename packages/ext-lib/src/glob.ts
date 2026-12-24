@@ -8,12 +8,22 @@
  * between the two packages.
  */
 
-/** Glob/path overlap: exact, directory prefix, or '*' anywhere in either side. */
+/** Glob/path overlap: exact, directory prefix, or '*' anywhere in either side. Two
+ *  wildcard patterns also overlap when their static prefixes share a path tree. */
 export function globOverlap(a: string, b: string): boolean {
 	const x = a.replace(/\/+$/, "");
 	const y = b.replace(/\/+$/, "");
 	if (x === y) return true;
-	if (x.includes("*")) return new RegExp(`^${x.split("*").map(escapeRe).join(".*")}$`).test(y);
+	if (x.includes("*")) {
+		if (new RegExp(`^${x.split("*").map(escapeRe).join(".*")}$`).test(y)) return true;
+		if (y.includes("*")) {
+			const px = x.split("*")[0].replace(/\/+$/, "");
+			const py = y.split("*")[0].replace(/\/+$/, "");
+			if (px === "" || py === "") return true;
+			return px === py || px.startsWith(`${py}/`) || py.startsWith(`${px}/`);
+		}
+		return false;
+	}
 	if (y.includes("*")) return new RegExp(`^${y.split("*").map(escapeRe).join(".*")}$`).test(x);
 	return x.startsWith(`${y}/`) || y.startsWith(`${x}/`);
 }
