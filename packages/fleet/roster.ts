@@ -86,6 +86,8 @@ export interface Roster {
 	sessionId: string;
 	startedAt: number;
 	crew: Worker[];
+	/** Earlier workers replaced when a terminal name was reused by a fresh hire. */
+	superseded?: Worker[];
 }
 
 function path(sessionId: string): string {
@@ -111,6 +113,7 @@ export function load(sessionId: string): Roster {
 		delete (raw as Roster & { namePool?: unknown; nextName?: unknown }).namePool;
 		delete (raw as Roster & { namePool?: unknown; nextName?: unknown }).nextName;
 		raw.crew = Array.isArray(raw.crew) ? raw.crew : [];
+		raw.superseded = Array.isArray(raw.superseded) ? raw.superseded : [];
 		for (const w of raw.crew) {
 			if (typeof w.handleUnverified !== "boolean") w.handleUnverified = false;
 			if (typeof w.notResumableReason !== "string") w.notResumableReason = null;

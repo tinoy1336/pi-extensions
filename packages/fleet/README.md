@@ -78,6 +78,38 @@ a reclaimed claim is never restored, and a task naming no paths against a record
 nothing to carry is refused with the declaration to pass, because starting a run that
 cannot write is the same failure one step later.
 
+**Claims narrow, release and move without retirement.** `claims` with `op` `set`, `narrow`,
+`release` or `list` edits a live worker's owns and exclusive tokens while preserving the
+guard generation, so the running worker keeps accepting writes under its new claim.
+`narrow` only accepts paths inside the current coverage; `release` removes named tokens and
+reports a typo; `reassign` moves owned paths from one live worker to another after checking
+the target against every other crew claim. `lease` with `op` `acquire`, `renew`, `release`
+or `status` holds an exclusive token for a bounded `ttlSeconds` (default 300, ceiling
+86400). A lease conflicts with another worker's lease on the same token, with a lifetime
+exclusive claim on that token, and with another worker's lease when a claim takes the token.
+Use short tokens such as `build`, `restart` and `screen-input` instead of one composite
+`desktop` lifetime claim when the work only needs one window.
+
+**Control actions settle without a queued steer.** `interrupt` asks pi-subagents to pause
+a live run while leaving its claim in place. `stop` calls pi-subagents' direct stop; when
+the run settles, the worker's claim and leases release, and a still-settling run shows
+`retiring` until the next reconcile. `cancel-steer` removes one matching queued steer
+request by its `requestId`. `retire` also accepts `direct: true`, which uses stop instead
+of the clock-out steer, and `closeRows: true`, which closes open board rows with an audit
+line instead of refusing. A worker whose run completed successfully auto-closes its stale
+open rows and records the artifact path in the row description; a completion notice warns
+when rows remain open because the board could not be written. `status` returns one compact
+record per worker (state, current tool, elapsed, claims, leases, open board rows, last
+report path and queued steer count), `rows` returns a one-line board summary, and `roster`
+defaults to a compact summary with full records behind `detail: "full"`.
+
+**Terminal names are reusable.** A fresh `hire` under a name whose record is `retired`,
+`handed-off` or `not-resumable` replaces the old worker with a new process and fresh
+claims; the old record moves to `superseded`. Live, idle and resumable records still
+refuse reuse. Every generated worker brief now carries the bounded-command rule, the
+read/grep file-tool rule, the no-home-scan rule and the test-isolation rule for stubbing
+`xdg-open`, `notify-send`, `systemctl` and route/socket clients.
+
 ## Works better with
 
 | Neighbour | You gain | You lose without it | Install |

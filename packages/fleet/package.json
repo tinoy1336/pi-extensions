@@ -20,9 +20,12 @@
 	"files": [
 		"adopt.ts",
 		"board.ts",
+		"brief.ts",
+		"claim-ops.ts",
 		"index.ts",
 		"items.ts",
 		"launch.ts",
+		"leases.ts",
 		"mode.ts",
 		"predicates.ts",
 		"release.ts",

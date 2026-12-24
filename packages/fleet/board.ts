@@ -169,17 +169,17 @@ export function openRowsOf(rows: BoardRow[], worker: string): OpenRow[] {
  * owns on it. Read-only — it replays the branch and writes nothing, neither to the
  * board nor anywhere else, so a refusal leaves the session exactly as it found it.
  */
-export async function openRowsFor(session: BoardSession, worker: string): Promise<OpenRow[]> {
+export async function rowsFor(session: BoardSession, worker: string): Promise<BoardRow[]> {
 	// Await the resolution rather than reading the module handle: the handle is assigned
 	// only when the neighbour's import chain settles, so a read taken first sees null and
 	// would report a board with no rows while the package is present.
-	if (!(await warmBoard()) || !board) {
-		// An unreadable board means no rows are visible, never a throw. The neighbour's
-		// absence is already reported by name, once, through optionalNeighbour.
-		return [];
-	}
+	if (!(await warmBoard()) || !board) return [];
 	const state = board.replayFromBranch({ sessionManager: session });
-	return openRowsOf((state.tasks ?? []) as BoardRow[], worker);
+	return ((state.tasks ?? []) as BoardRow[]).filter((row) => rowWorker(row.subject) === worker);
+}
+
+export async function openRowsFor(session: BoardSession, worker: string): Promise<OpenRow[]> {
+	return openRowsOf(await rowsFor(session, worker), worker);
 }
 
 // ── Pure: the scope match ──
@@ -476,6 +476,135 @@ export async function closeRetiredWorkerRows(
 		}
 	}
 	return report;
+}
+
+export interface CompletionReport {
+	closed: Array<{ id: number; subject: string; reportPath: string | null }>;
+	untouched: RowSkip[];
+	refused: string[];
+	appended: boolean;
+	refreshed: boolean;
+}
+
+/** Close the open rows a worker left behind when its run COMPLETED successfully.
+ *  The row keeps its subject and becomes completed, with the artifact path recorded
+ *  in the description; no supersession claim is invented. */
+export async function closeCompletedWorkerRows(
+	worker: { name: string; reportPath?: string | null },
+	ctx: BoardCtx,
+): Promise<CompletionReport> {
+	const warmed = await warmBoard();
+	const api = warmed ? board : null;
+	if (!api) {
+		return {
+			closed: [],
+			untouched: [],
+			refused: [`the board needs ${RPIV}, which is not installed: ${worker.name}'s rows stay open`],
+			appended: false,
+			refreshed: false,
+		};
+	}
+	const state = api.replayFromBranch({ sessionManager: ctx.session });
+	const rows = (state.tasks ?? []) as BoardRow[];
+	const report: CompletionReport = {
+		closed: [],
+		untouched: [],
+		refused: [],
+		appended: false,
+		refreshed: false,
+	};
+	const open = rows.filter(
+		(row) =>
+			OPEN_STATUSES.includes(row.status) &&
+			rowWorker(row.subject) === worker.name &&
+			!markedClosed(row.subject),
+	);
+	for (const row of rows) {
+		if (
+			OPEN_STATUSES.includes(row.status) &&
+			rowWorker(row.subject) === worker.name &&
+			!open.includes(row)
+		) {
+			report.untouched.push({
+				id: row.id,
+				subject: row.subject,
+				why: "already carries a closure marker",
+			});
+		}
+	}
+	if (open.length === 0) return report;
+	let next = state;
+	const artifact = worker.reportPath?.trim() || null;
+	for (const row of open) {
+		const note = artifact
+			? `closed when ${worker.name}'s run completed: artifact ${artifact}.`
+			: `closed when ${worker.name}'s run completed with no artifact path recorded.`;
+		const existing = typeof row.description === "string" ? row.description.trim() : "";
+		const description = existing === "" ? note : `${existing}\n${note}`;
+		const result = api.applyTaskMutation(next, "update", {
+			id: row.id,
+			status: "completed",
+			description,
+		});
+		if (result.op.kind === "error") {
+			report.refused.push(`#${row.id} left open: ${result.op.message}`);
+			continue;
+		}
+		next = result.state;
+		report.closed.push({ id: row.id, subject: row.subject, reportPath: artifact });
+	}
+	if (report.closed.length === 0) return report;
+	const details = {
+		action: "update",
+		params: {
+			ids: report.closed.map((c) => c.id),
+			status: "completed",
+			by: `fleet completion (${worker.name})`,
+		},
+		tasks: next.tasks,
+		nextId: next.nextId,
+	};
+	try {
+		ctx.session.appendMessage?.({
+			role: "toolResult",
+			toolCallId: `fleet-complete-${Date.now()}-${process.pid}`,
+			toolName: "todo",
+			content: [{ type: "text", text: "fleet closed stale board rows after the worker completed" }],
+			details,
+			isError: false,
+			timestamp: Date.now(),
+		});
+		report.appended = true;
+	} catch {
+		/* the report says whether the durable write landed */
+	}
+	if (report.appended) {
+		try {
+			ctx.emit?.(REFRESH_CHANNEL, { sid: ctx.sid });
+			report.refreshed = true;
+		} catch {
+			/* a refresh fault must never fail a completion */
+		}
+	}
+	return report;
+}
+
+export function renderCompletion(report: CompletionReport): Record<string, unknown> {
+	return {
+		closed: report.closed.map(
+			(c) =>
+				`#${c.id} "${c.subject}" — completed with run${c.reportPath ? ` (${c.reportPath})` : ""}`,
+		),
+		...(report.untouched.length
+			? { untouched: report.untouched.map((s) => `#${s.id} left as-is: ${s.why}`) }
+			: {}),
+		...(report.refused.length ? { refused: report.refused } : {}),
+		board: report.appended
+			? report.refreshed
+				? "closed on the session branch and the live board was refreshed"
+				: "closed on the session branch; the live-view refresh could not be emitted"
+			: "NOT closed: the branch append failed, so these rows are still open",
+	};
 }
 
 /** The report as a tool result carries it: one bounded line per row. */

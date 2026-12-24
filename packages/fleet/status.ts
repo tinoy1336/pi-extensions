@@ -7,7 +7,16 @@
  * whose record is absent is NOT that case: absence is reported as absence, and the
  * caller may attempt a resume and let the run's owner answer.
  */
-import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync } from "node:fs";
+import {
+	closeSync,
+	existsSync,
+	fstatSync,
+	openSync,
+	readdirSync,
+	readFileSync,
+	readSync,
+	unlinkSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { hookLog } from "@tinoy/pi-ext-lib";
@@ -53,7 +62,14 @@ export interface RunRow {
 	state?: string;
 	startedAt?: number;
 	updatedAt?: number;
-	activity?: { lastActivityAt?: number };
+	activity?: {
+		lastActivityAt?: number;
+		currentTool?: string;
+		currentToolStartedAt?: number;
+		state?: string;
+		turnCount?: number;
+		toolCount?: number;
+	};
 	/** Some rows carry the stamp flat instead of nesting it under `activity`. */
 	lastActivityAt?: number;
 	tokens?: { input?: number; output?: number; total?: number };
@@ -313,6 +329,10 @@ function readJsonFile(p: string): Record<string, unknown> | null {
 	} catch {
 		return null;
 	}
+}
+
+export function runAsyncDir(runId: string): string {
+	return join(SUBAGENT_ASYNC_DIR, runId);
 }
 
 export function runStatusPath(runId: string): string {
@@ -835,4 +855,92 @@ export function human(ms: number): string {
 	if (s < 60) return `${s}s`;
 	const m = Math.floor(s / 60);
 	return `${m}m${String(s % 60).padStart(2, "0")}s`;
+}
+
+/** The tool a live row names, when pi-subagents reports it. */
+export function rowCurrentTool(row: RunRow | undefined): string | null {
+	const tool = row?.activity?.currentTool;
+	return typeof tool === "string" && tool.length > 0 ? tool : null;
+}
+
+function jsonCount(dir: string): number {
+	try {
+		return readdirSync(dir).filter((f) => f.endsWith(".json")).length;
+	} catch {
+		return 0;
+	}
+}
+
+/** Pending control requests in a run's own inbox: queued steers and stops, and
+ *  whether each inbox has been closed by the runner. */
+export function controlState(runId: string | null | undefined): {
+	steering: number;
+	stops: number;
+	steerInboxClosed: boolean;
+	stopInboxClosed: boolean;
+} {
+	if (!runId) return { steering: 0, stops: 0, steerInboxClosed: false, stopInboxClosed: false };
+	const control = join(runAsyncDir(runId), "control");
+	return {
+		steering: jsonCount(join(control, "steer-requests")),
+		stops: jsonCount(join(control, "stop-requests")),
+		steerInboxClosed: existsSync(join(control, "steer-inbox-closed.json")),
+		stopInboxClosed: existsSync(join(control, "stop-inbox-closed.json")),
+	};
+}
+
+/** Remove one queued steering request before the runner consumes it. The request
+ *  file is matched by its own JSON id, never by guessing the encoded filename. */
+export function cancelSteerRequest(
+	runId: string | null | undefined,
+	requestId: string,
+): { ok: boolean; removed: string | null; message: string } {
+	if (!runId) return { ok: false, removed: null, message: "the worker has no run id." };
+	const id = requestId.trim();
+	if (!id) return { ok: false, removed: null, message: "cancel-steer needs requestId." };
+	const dir = join(runAsyncDir(runId), "control", "steer-requests");
+	try {
+		for (const file of readdirSync(dir).filter((f) => f.endsWith(".json"))) {
+			const p = join(dir, file);
+			try {
+				const raw = readFileSync(p, "utf8");
+				const req = JSON.parse(raw) as { id?: unknown };
+				if (req.id === id) {
+					unlinkSync(p);
+					return { ok: true, removed: p, message: `cancelled queued steer ${id}.` };
+				}
+			} catch {
+				/* unreadable request file: keep scanning for the id */
+			}
+		}
+	} catch {
+		return { ok: false, removed: null, message: `no steer inbox at ${dir}.` };
+	}
+	return { ok: false, removed: null, message: `no queued steer '${id}' in ${dir}.` };
+}
+
+/** The newest tool call named in a run transcript, used as a status fallback when
+ *  the snapshot carries no current tool. */
+export function lastToolName(sessionFile: string | null | undefined): string | null {
+	if (!sessionFile) return null;
+	const lines = tailLines(sessionFile, TRANSCRIPT_TAIL_BYTES);
+	for (let i = lines.length - 1; i >= 0; i--) {
+		const line = lines[i] ?? "";
+		if (!line.trim()) continue;
+		let entry: { message?: { content?: unknown } };
+		try {
+			entry = JSON.parse(line) as typeof entry;
+		} catch {
+			continue;
+		}
+		const content = entry.message?.content;
+		if (!Array.isArray(content)) continue;
+		for (let j = content.length - 1; j >= 0; j--) {
+			const c = content[j] as { type?: unknown; name?: unknown };
+			if (c?.type === "toolCall" && typeof c.name === "string" && c.name.length > 0) {
+				return c.name;
+			}
+		}
+	}
+	return null;
 }

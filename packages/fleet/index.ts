@@ -29,8 +29,11 @@ import { identityClaimLive } from "@tinoy/pi-io-guard/identity.ts";
 import { Type } from "typebox";
 import * as adopt from "./adopt.ts";
 import * as board from "./board.ts";
+import { workerBrief } from "./brief.ts";
+import { broadClaimWarnings, moveClaimPaths, narrowOwns, removeClaimPaths } from "./claim-ops.ts";
 import * as items from "./items.ts";
 import { classify, rpc, spawnParams } from "./launch.ts";
+import * as leases from "./leases.ts";
 import * as mode from "./mode.ts";
 import {
 	claimConflict,
@@ -47,17 +50,21 @@ import {
 	runProvablyGone,
 	serializeTask,
 } from "./predicates.ts";
-import { releaseClaim } from "./release.ts";
+import { releaseClaim, withdrawClaim } from "./release.ts";
 import * as retire from "./retire.ts";
 import * as roster from "./roster.ts";
 import { FOREMAN_SECTION } from "./section.ts";
 import {
 	adoptionCandidates,
+	cancelSteerRequest,
+	controlState,
 	formatContext,
 	human,
 	isLiveRow,
+	isPidAlive,
 	landingsSince,
 	lastRunOutcome,
+	lastToolName,
 	loadWindowMs,
 	newLiveRows,
 	normalizeRuns,
@@ -66,6 +73,7 @@ import {
 	type RunRow,
 	readRunRecord,
 	resumeFailureKind,
+	rowCurrentTool,
 	rowFromRunRecord,
 	rowLastActivity,
 	rowTokens,
@@ -152,6 +160,49 @@ function sessionIdentity(ctx: Ctx): string {
 	return ctx?.sessionManager?.getSessionFile?.() ?? sid(ctx);
 }
 
+/** pi-subagents answers this when the stop request was persisted for a paused run
+ *  but process-terminal proof is not observed yet; the stop is pending, not lost. */
+function stopPendingMessage(message: string | undefined): boolean {
+	return (
+		typeof message === "string" &&
+		/Stop request persisted|terminal proof is not ready|Runner stop inbox is closed/i.test(message)
+	);
+}
+
+/** A paused run whose runner process has exited is resumable but has no process to
+ *  stop; pi-subagents 0.90.0 can leave its process-terminal proof unknown. */
+function pausedRunProcessGone(runId: string | null, rowState: string | undefined): boolean {
+	if ((rowState ?? "").toLowerCase() !== "paused") return false;
+	const rec = readRunRecord(runId);
+	return rec !== null && !isPidAlive(rec.pid);
+}
+
+/** A live lease held by another worker on one of the wanted exclusive tokens. */
+function leaseClaimConflict(worker: string, tokens: string[]): string | null {
+	const lease = leases.leaseConflictFor(worker, tokens);
+	if (!lease) return null;
+	return `refused: '${lease.token}' is leased by ${lease.worker} for another ${leases.remainingSeconds(lease)}s (expires ${new Date(lease.expiresAt).toISOString()}). Wait for expiry or release the lease first.`;
+}
+
+/** An exclusive token already held as a lifetime claim by another worker. */
+function rosterExclusiveConflict(
+	r: roster.Roster,
+	worker: string,
+	tokens: string[],
+): { token: string; owner: string; since: number } | null {
+	const conflict = claimConflict(
+		roster.claims(r, worker).filter((c) => c.path.startsWith("exclusive:")),
+		tokens.map((t) => `exclusive:${t}`),
+	);
+	return conflict
+		? {
+				token: conflict.path.replace("exclusive:", ""),
+				owner: conflict.owner,
+				since: conflict.since,
+			}
+		: null;
+}
+
 export default function (pi: ExtensionAPI): void {
 	roster.prune();
 	mode.pruneOld();
@@ -206,10 +257,18 @@ export default function (pi: ExtensionAPI): void {
 	 *  other. */
 	const ACTIONS = [
 		"roster",
+		"status",
+		"rows",
 		"hire",
 		"assign",
 		"widen",
+		"claims",
+		"reassign",
+		"lease",
 		"steer",
+		"interrupt",
+		"stop",
+		"cancel-steer",
 		"retire",
 		"review",
 		"items",
@@ -368,6 +427,9 @@ export default function (pi: ExtensionAPI): void {
 			// Workers that settled as `retired` in this call: a retired worker can no
 			// longer close its own board rows, so they are closed below.
 			const boardRetirements: roster.Worker[] = [];
+			// Workers whose run completed successfully in this pass: stale open rows are
+			// closed with the run's artifact path rather than left for retire to refuse on.
+			const boardCompletions: roster.Worker[] = [];
 			// A worker whose post-resume handle could not be reconciled retries here:
 			// the live row that no other crew member claims is its new run.
 			for (const w of r.crew) {
@@ -397,6 +459,7 @@ export default function (pi: ExtensionAPI): void {
 					// The vocabulary matches the run's real outcome: a failed run is
 					// reported as failed, never rounded up to `completed`.
 					w.state = term;
+					if (term === "completed") boardCompletions.push(w);
 					changed = true;
 				} else if (isLiveRow(row)) {
 					if (w.state !== "retiring") w.state = "live";
@@ -410,6 +473,7 @@ export default function (pi: ExtensionAPI): void {
 					resumeFailureKind({ message: w.notResumableReason ?? "" }) !== "no-session"
 				) {
 					w.state = term ?? (isLiveRow(row) ? "live" : "completed");
+					if (w.state === "completed") boardCompletions.push(w);
 					w.notResumableReason = null;
 					changed = true;
 				}
@@ -423,7 +487,11 @@ export default function (pi: ExtensionAPI): void {
 				changed = true;
 			}
 			if (changed) roster.save(r);
-			const boardOut = await closeBoardRows(r, boardRetirements);
+			const boardOut = [
+				...(await closeBoardRows(r, boardRetirements)),
+				...(await closeCompletedRows(r, boardCompletions)),
+			];
+			const activeLeases = leases.listActiveLeases();
 			const crewOut = r.crew.map((w) => {
 				const row = rows.find((x) => x.id === w.asyncRunId);
 				trackRun(w);
@@ -465,6 +533,7 @@ export default function (pi: ExtensionAPI): void {
 					fatigueBasis: `spentTokens >= ${FATIGUE_TOKENS}`,
 					owns: w.owns,
 					exclusive: w.exclusive,
+					leases: activeLeases.filter((l) => l.worker === w.name).map((l) => l.token),
 					authored: w.authored,
 					...(w.reportPath ? { reportPath: w.reportPath } : {}),
 					// What the worker's LAST run left behind — state, end time and the two
@@ -499,17 +568,43 @@ export default function (pi: ExtensionAPI): void {
 					nextLegalActions: nextLegal(w),
 				};
 			});
+			const detail = typeof args.detail === "string" ? args.detail.trim().toLowerCase() : "summary";
+			const full = detail === "full";
+			const shownCrew = full
+				? crewOut
+				: crewOut.map((c) => ({
+						name: c.name,
+						state: c.state,
+						scope: c.scope,
+						idleSeconds: c.idleSeconds,
+						context: c.context,
+						spentTokens: c.spentTokens,
+						fatigue: c.fatigue,
+						owns: c.owns,
+						exclusive: c.exclusive,
+						leases: c.leases,
+						...("reportPath" in c && c.reportPath ? { reportPath: c.reportPath } : {}),
+						...("failure" in c && c.failure ? { failure: c.failure } : {}),
+						nextLegalActions: c.nextLegalActions,
+					}));
 			roster.save(r);
 			return ok(
 				json({
 					ok: true,
 					action,
-					crew: crewOut,
+					detail: full ? "full" : "summary",
+					crew: shownCrew,
+					...(full
+						? {}
+						: {
+								detailHint:
+									'pass detail:"full" for lastRun, contextHighWater, authored and landings per worker; use action status name:<worker> for one compact record',
+							}),
 					...(boardOut.length ? { board: boardOut } : {}),
 					...(released.length ? { released: released.map((w) => w.name) } : {}),
 					notice: crewOut.length ? undefined : "no crew yet; next legal action: hire",
 				}),
-				{ ok: true, action, crew: crewOut, ...(boardOut.length ? { board: boardOut } : {}) },
+				{ ok: true, action, crew: shownCrew, ...(boardOut.length ? { board: boardOut } : {}) },
 			);
 		}
 
@@ -556,19 +651,19 @@ export default function (pi: ExtensionAPI): void {
 			// first, so a second entry under a name in use leaves the other addressable
 			// only by accident.
 			const existing = roster.find(r, name);
-			if (existing) {
-				// A retired/handed-off record KEEPS its name, so "retire it and hire again"
-				// would refuse a second time: only a different name reaches a fresh worker.
-				const stillAssignable =
-					existing.state !== "retired" &&
-					existing.state !== "handed-off" &&
-					existing.state !== "not-resumable";
+			const existingIndex = existing ? r.crew.indexOf(existing) : -1;
+			// A terminal record no longer owns its name: a fresh hire under the same name
+			// replaces it (fresh process, fresh claims) and keeps the old record in
+			// `superseded`. Live, idle or resumable records still refuse reuse.
+			const reusable =
+				existing !== undefined &&
+				(existing.state === "retired" ||
+					existing.state === "handed-off" ||
+					existing.state === "not-resumable");
+			if (existing && !reusable) {
 				return refuse(
 					action,
-					`'${existing.name}' is already in this crew (${existing.state}, hired for '${existing.scope}') — one name addresses one worker. ` +
-						(stillAssignable
-							? `Assign ${existing.name} if the work belongs to its scope, or hire under a different name — the caller chooses it.`
-							: `Its record keeps the name, so hire under a different one the caller chooses.`),
+					`'${existing.name}' is already in this crew (${existing.state}, hired for '${existing.scope}') — one name addresses one worker. Assign ${existing.name} if the work belongs to its scope, or retire ${existing.name} and hire again under the same name.`,
 				);
 			}
 			const workerName: string = name;
@@ -584,15 +679,15 @@ export default function (pi: ExtensionAPI): void {
 			if (released.length) roster.save(r);
 			const conflict = claimConflict(roster.claims(r), decl.owns);
 			if (conflict) return refuse(action, overlapMessage(decl.owns, conflict));
-			const xconf = claimConflict(
-				roster.claims(r).filter((c) => c.path.startsWith("exclusive:")),
-				decl.exclusive.map((t) => `exclusive:${t}`),
-			);
+			const xconf = rosterExclusiveConflict(r, workerName, decl.exclusive);
 			if (xconf)
 				return refuse(
 					action,
-					`refused: '${xconf.path.replace("exclusive:", "")}' is held by ${xconf.owner} (claim age ${human(Date.now() - xconf.since)}).`,
+					`refused: '${xconf.token}' is held by ${xconf.owner} (claim age ${human(Date.now() - xconf.since)}).`,
 				);
+			const leaseErr = leaseClaimConflict(workerName, decl.exclusive);
+			if (leaseErr) return refuse(action, leaseErr);
+			const warnings = broadClaimWarnings(decl.owns);
 
 			const worker = roster.newWorker(workerName, scope);
 			worker.owns = decl.owns;
@@ -600,7 +695,9 @@ export default function (pi: ExtensionAPI): void {
 			worker.exclusiveDeclared = true;
 			worker.authored = [...new Set([scope, ...decl.owns])];
 			// Publish ownership BEFORE the worker starts, so its very first write is
-			// checked against the claim the dispatcher intended.
+			// checked against the claim the dispatcher intended. Reusing a terminal name
+			// clears any lease the previous incarnation left behind.
+			if (reusable) leases.releaseWorkerLeases(workerName);
 			syncClaim(session, workerName, scope, decl.owns, decl.exclusive);
 			const reply = await rpc(
 				pi,
@@ -629,9 +726,26 @@ export default function (pi: ExtensionAPI): void {
 			worker.asyncRunId = handle.id;
 			worker.childIndex = childIndexOf(reply.data);
 			trackRun(worker);
-			if (!handle.id) {
-				r.crew.push(worker);
+			const recordWorker = (): void => {
+				if (existingIndex >= 0) {
+					const old = r.crew[existingIndex];
+					r.superseded = [...(r.superseded ?? []), old];
+					r.crew.splice(existingIndex, 1, worker);
+				} else {
+					r.crew.push(worker);
+				}
 				roster.save(r);
+			};
+			const revivedFrom = reusable
+				? {
+						state: existing.state,
+						scope: existing.scope,
+						asyncRunId: existing.asyncRunId,
+						runIds: existing.runIds,
+					}
+				: null;
+			if (!handle.id) {
+				recordWorker();
 				return ok(
 					json({
 						ok: false,
@@ -643,8 +757,7 @@ export default function (pi: ExtensionAPI): void {
 					{ ok: false, action },
 				);
 			}
-			r.crew.push(worker);
-			roster.save(r);
+			recordWorker();
 			return ok(
 				json({
 					ok: true,
@@ -654,6 +767,8 @@ export default function (pi: ExtensionAPI): void {
 					scope: worker.scope,
 					reuse: { decision: "none" },
 					claims: { owns: worker.owns, exclusive: worker.exclusive },
+					...(revivedFrom ? { revived: true, revivedFrom } : {}),
+					...(warnings.length ? { claimWarnings: warnings } : {}),
 					nextLegalActions: nextLegal(worker),
 				}),
 				{ ok: true, action, worker: worker.name },
@@ -1315,6 +1430,167 @@ export default function (pi: ExtensionAPI): void {
 			);
 		}
 
+		// ── reassign — move owned paths between two live claims ──
+		if (action === "reassign") {
+			const fromName = typeof args.from === "string" ? args.from.trim() : "";
+			const toName = typeof args.to === "string" ? args.to.trim() : "";
+			if (!fromName) return refuse(action, "reassign needs from — the worker giving up the paths.");
+			if (!toName) return refuse(action, "reassign needs to — the worker taking the paths.");
+			if (!isNameLike(fromName)) return refuse(action, notANameMessage(fromName));
+			if (!isNameLike(toName)) return refuse(action, notANameMessage(toName));
+			if (fromName === toName) return refuse(action, "reassign needs two different workers.");
+			const source = roster.find(r, fromName);
+			if (!source)
+				return refuse(
+					action,
+					`unknown worker '${fromName}'. live crew: ${r.crew.map((c) => c.name).join(", ") || "(none)"}.`,
+				);
+			const target = roster.find(r, toName);
+			if (!target)
+				return refuse(
+					action,
+					`unknown worker '${toName}'. live crew: ${r.crew.map((c) => c.name).join(", ") || "(none)"}.`,
+				);
+			if (!roster.holdsClaim(source))
+				return refuse(
+					action,
+					`${source.name} is ${source.state} and no longer holds a claim to move.`,
+				);
+			if (!roster.holdsClaim(target) || target.state === "handed-off")
+				return refuse(action, `${target.name} is ${target.state} and cannot take ownership.`);
+			const wanted = normalizeOwns(Array.isArray(args.owns) ? (args.owns as string[]) : []);
+			if (!wanted.ok) return refuse(action, wanted.message);
+			const moved = moveClaimPaths(source.owns, target.owns, wanted.tokens);
+			if (!moved.ok) return refuse(action, moved.message);
+			const others = roster.claims(r).filter((c) => c.owner !== fromName && c.owner !== toName);
+			const conflict = claimConflict(others, moved.moved);
+			if (conflict) return refuse(action, overlapMessage(moved.moved, conflict));
+			source.owns = moved.sourceOwns;
+			target.owns = moved.targetOwns;
+			syncClaim(session, source.name, source.scope, source.owns, source.exclusive);
+			syncClaim(session, target.name, target.scope, target.owns, target.exclusive);
+			roster.save(r);
+			hookLog("fleet", "claim-reassigned", {
+				from: source.name,
+				to: target.name,
+				paths: moved.moved,
+				fromOwns: source.owns,
+				toOwns: target.owns,
+			});
+			return ok(
+				json({
+					ok: true,
+					action,
+					moved: moved.moved,
+					from: { name: source.name, owns: source.owns, exclusive: source.exclusive },
+					to: { name: target.name, owns: target.owns, exclusive: target.exclusive },
+					nextLegalActions: ["roster", "status", "claims"],
+				}),
+				{ ok: true, action, from: source.name, to: target.name },
+			);
+		}
+
+		// ── lease — bounded exclusive resource tokens ──
+		if (action === "lease") {
+			const op = typeof args.op === "string" ? args.op.trim().toLowerCase() : "status";
+			const tokenArg = typeof args.token === "string" ? args.token.trim() : "";
+			if (op === "status" || op === "list") {
+				const now = Date.now();
+				const active = leases.listActiveLeases(now).map((l) => ({
+					token: l.token,
+					worker: l.worker,
+					acquiredAt: l.acquiredAt,
+					expiresAt: l.expiresAt,
+					remainingSeconds: leases.remainingSeconds(l, now),
+					...(l.note ? { note: l.note } : {}),
+				}));
+				return ok(json({ ok: true, action, op: "status", leases: active }), {
+					ok: true,
+					action,
+					count: active.length,
+				});
+			}
+			if (op === "release") {
+				const token = leases.normalizeLeaseToken(tokenArg);
+				if (!token.ok) return refuse(action, token.message);
+				const worker =
+					typeof args.name === "string" && args.name.trim() ? args.name.trim() : undefined;
+				const released = leases.releaseLease(token.token, worker ? { worker } : {});
+				if (!released.ok) return refuse(action, released.message);
+				hookLog("fleet", "lease-released", {
+					token: released.lease.token,
+					worker: released.lease.worker,
+					by: worker ?? "foreman",
+				});
+				return ok(
+					json({
+						ok: true,
+						action,
+						op: "release",
+						token: released.lease.token,
+						releasedFrom: released.lease.worker,
+					}),
+					{ ok: true, action, token: released.lease.token },
+				);
+			}
+			if (op !== "acquire" && op !== "renew")
+				return refuse(action, `unknown lease op '${op}'. Use acquire, renew, release or status.`);
+			if (!name) return refuse(action, "lease acquire needs name — the worker taking the token.");
+			if (!isNameLike(name)) return refuse(action, notANameMessage(name));
+			const w = roster.find(r, name);
+			if (!w)
+				return refuse(
+					action,
+					`unknown worker '${name}'. live crew: ${r.crew.map((c) => c.name).join(", ") || "(none)"}.`,
+				);
+			if (!roster.holdsClaim(w) || (w.state !== "live" && w.state !== "idle"))
+				return refuse(
+					action,
+					`${w.name} is ${w.state} — leases are for a live worker; hire or assign one first.`,
+				);
+			const token = leases.normalizeLeaseToken(tokenArg);
+			if (!token.ok) return refuse(action, token.message);
+			const held = rosterExclusiveConflict(r, w.name, [token.token]);
+			if (held)
+				return refuse(
+					action,
+					`refused: '${held.token}' is held as an exclusive claim by ${held.owner} (claim age ${human(Date.now() - held.since)}).`,
+				);
+			const ttlArg = args.ttlSeconds;
+			if (ttlArg !== undefined && typeof ttlArg !== "number")
+				return refuse(action, "lease ttlSeconds must be a number.");
+			const note =
+				typeof args.reason === "string" && args.reason.trim() ? args.reason.trim() : undefined;
+			const got = leases.acquireLease({
+				token: token.token,
+				worker: w.name,
+				sessionId: session,
+				ttlSeconds: ttlArg as number | undefined,
+				...(note ? { note } : {}),
+			});
+			if (!got.ok) return refuse(action, got.message);
+			hookLog("fleet", "lease-acquired", {
+				token: got.lease.token,
+				worker: w.name,
+				expiresAt: got.lease.expiresAt,
+				renewed: got.renewed,
+			});
+			return ok(
+				json({
+					ok: true,
+					action,
+					op,
+					token: got.lease.token,
+					worker: got.lease.worker,
+					acquiredAt: got.lease.acquiredAt,
+					expiresAt: got.lease.expiresAt,
+					remainingSeconds: leases.remainingSeconds(got.lease),
+					renewed: got.renewed,
+				}),
+				{ ok: true, action, token: got.lease.token, worker: w.name },
+			);
+		}
+
 		// ── shared worker resolution ──
 		if (!name) return refuse(action, `${action} needs name.`);
 		if (isIdLike(name)) {
@@ -1331,6 +1607,375 @@ export default function (pi: ExtensionAPI): void {
 				action,
 				`unknown worker '${name}'. live crew: ${r.crew.map((c) => c.name).join(", ") || "(none)"}.`,
 			);
+
+		// ── status — one compact per-worker record ──
+		if (action === "status") {
+			const rows = await statusRows();
+			const row = rows.find((x) => x.id === w.asyncRunId);
+			const rec = readRunRecord(w.asyncRunId);
+			const now = Date.now();
+			const startedAt = row?.startedAt ?? w.hiredAt;
+			const elapsedMs = Math.max(0, now - startedAt);
+			const last = row ? rowLastActivity(row) : null;
+			const tool = rowCurrentTool(row) ?? lastToolName(rec?.sessionFile);
+			const toolAge =
+				tool &&
+				row?.activity?.currentTool === tool &&
+				typeof row.activity.currentToolStartedAt === "number"
+					? Math.max(0, Math.round((now - row.activity.currentToolStartedAt) / 1000))
+					: null;
+			const control = controlState(w.asyncRunId);
+			const activeLeases = leases.listActiveLeases(now).filter((l) => l.worker === w.name);
+			let openRows: board.OpenRow[] = [];
+			const bs = boardSession();
+			if (bs) openRows = await board.openRowsFor(bs, w.name);
+			const reportPath = reportPathFor(w, session);
+			const compact = {
+				name: w.name,
+				state: w.state,
+				runState: row?.state ?? rec?.state ?? null,
+				scope: w.scope,
+				elapsedSeconds: Math.round(elapsedMs / 1000),
+				elapsed: human(elapsedMs),
+				currentTool: tool,
+				currentToolSeconds: toolAge,
+				idleSeconds: last !== null ? Math.max(0, Math.round((now - last) / 1000)) : null,
+				owns: w.owns,
+				exclusive: w.exclusive,
+				leases: activeLeases.map((l) => ({
+					token: l.token,
+					remainingSeconds: leases.remainingSeconds(l, now),
+				})),
+				openBoardRows: { count: openRows.length, rows: openRows.slice(0, 8) },
+				lastReportPath: reportPath,
+				pendingSteering: control.steering,
+				pendingStops: control.stops,
+				...(w.failure ? { failure: w.failure } : {}),
+				...(w.notResumableReason ? { notResumableReason: w.notResumableReason } : {}),
+				nextLegalActions: nextLegal(w),
+			};
+			return ok(json({ ok: true, action, worker: compact }), {
+				ok: true,
+				action,
+				worker: w.name,
+				state: w.state,
+			});
+		}
+
+		// ── rows — one-line board summary for a worker ──
+		if (action === "rows") {
+			const bs = boardSession();
+			if (!bs)
+				return refuse(action, "this session has no board surface to read the worker's rows from.");
+			const all = await board.rowsFor(bs, w.name);
+			const open = board.openRowsOf(all, w.name);
+			const closed = all.length - open.length;
+			const shown = open
+				.slice(0, 8)
+				.map(
+					(r) =>
+						`#${r.id} ${r.status} "${r.subject.length > 60 ? `${r.subject.slice(0, 57)}…` : r.subject}"`,
+				);
+			const more = open.length > shown.length ? ` (+${open.length - shown.length} more)` : "";
+			const summary =
+				`${w.name}: ${open.length} open row${open.length === 1 ? "" : "s"}` +
+				(shown.length ? ` — ${shown.join("; ")}${more}` : "") +
+				(closed ? ` (${closed} closed)` : "");
+			return ok(
+				json({
+					ok: true,
+					action,
+					worker: w.name,
+					openCount: open.length,
+					closedCount: closed,
+					openRows: open,
+					summary,
+				}),
+				{ ok: true, action, worker: w.name, openCount: open.length, summary },
+			);
+		}
+
+		// ── claims — set, narrow or release a live claim ──
+		if (action === "claims") {
+			const op = typeof args.op === "string" ? args.op.trim().toLowerCase() : "list";
+			if (op === "list") {
+				return ok(
+					json({
+						ok: true,
+						action,
+						op,
+						worker: w.name,
+						claims: { owns: w.owns, exclusive: w.exclusive },
+						leases: leases
+							.listActiveLeases()
+							.filter((l) => l.worker === w.name)
+							.map((l) => l.token),
+					}),
+					{ ok: true, action, op, worker: w.name },
+				);
+			}
+			if (!roster.holdsClaim(w))
+				return refuse(action, `${w.name} is ${w.state} and no longer holds a claim.`);
+			const ownsGiven = Array.isArray(args.owns);
+			const exGiven = Array.isArray(args.exclusive);
+			if (!ownsGiven && !exGiven)
+				return refuse(action, `claims ${op} needs owns:[...] and/or exclusive:[...].`);
+			const normOwns = ownsGiven ? normalizeOwns(args.owns as string[]) : null;
+			if (normOwns && !normOwns.ok) return refuse(action, normOwns.message);
+			const normEx = exGiven ? normalizeExclusive(args.exclusive as string[]) : null;
+			if (normEx && !normEx.ok) return refuse(action, normEx.message);
+			let nextOwns = w.owns;
+			let nextEx = w.exclusive;
+			let added: string[] = [];
+			let removed: string[] = [];
+			if (op === "set") {
+				nextOwns = normOwns?.ok ? normOwns.tokens : w.owns;
+				nextEx = normEx?.ok ? normEx.tokens : w.exclusive;
+				const conflict = claimConflict(roster.claims(r, w.name), nextOwns);
+				if (conflict) return refuse(action, overlapMessage(nextOwns, conflict));
+				const xconf = rosterExclusiveConflict(r, w.name, nextEx);
+				if (xconf)
+					return refuse(
+						action,
+						`refused: '${xconf.token}' is held by ${xconf.owner} (claim age ${human(Date.now() - xconf.since)}).`,
+					);
+				const leaseErr = leaseClaimConflict(w.name, nextEx);
+				if (leaseErr) return refuse(action, leaseErr);
+				added = [...new Set([...nextOwns, ...nextEx])].filter(
+					(p) => ![...w.owns, ...w.exclusive].includes(p),
+				);
+				removed = [...new Set([...w.owns, ...w.exclusive])].filter(
+					(p) => ![...nextOwns, ...nextEx].includes(p),
+				);
+			} else if (op === "narrow") {
+				if (!normOwns || !normOwns.ok)
+					return refuse(action, "claims narrow needs owns:[...] naming the paths to keep.");
+				const narrowed = narrowOwns(w.owns, normOwns.tokens);
+				if (!narrowed.ok) return refuse(action, narrowed.message);
+				nextOwns = narrowed.owns;
+				removed = w.owns.filter((p) => !nextOwns.includes(p));
+			} else if (op === "release") {
+				if (normOwns?.ok) {
+					const res = removeClaimPaths(w.owns, normOwns.tokens);
+					if (res.missing.length > 0)
+						return refuse(
+							action,
+							`claims release: ${res.missing.join(", ")} ${res.missing.length === 1 ? "is not" : "are not"} in ${w.name}'s owns (${w.owns.join(", ") || "none"}).`,
+						);
+					nextOwns = res.remaining;
+					removed.push(...res.removed);
+				}
+				if (normEx?.ok) {
+					const res = removeClaimPaths(w.exclusive, normEx.tokens);
+					if (res.missing.length > 0)
+						return refuse(
+							action,
+							`claims release: ${res.missing.join(", ")} ${res.missing.length === 1 ? "is not" : "are not"} in ${w.name}'s exclusive (${w.exclusive.join(", ") || "none"}).`,
+						);
+					nextEx = res.remaining;
+					removed.push(...res.removed);
+				}
+				if (removed.length === 0)
+					return refuse(
+						action,
+						"claims release removed nothing; use claims set with owns:['none'] exclusive:['none'] to clear an empty claim.",
+					);
+			} else {
+				return refuse(action, `unknown claims op '${op}'. Use set, narrow, release or list.`);
+			}
+			w.owns = nextOwns;
+			w.exclusive = nextEx;
+			w.exclusiveDeclared = true;
+			syncClaim(session, w.name, w.scope, nextOwns, nextEx);
+			roster.save(r);
+			hookLog("fleet", "claim-changed", {
+				op,
+				worker: w.name,
+				added,
+				removed,
+				owns: nextOwns,
+				exclusive: nextEx,
+			});
+			const warnings = op === "set" ? broadClaimWarnings(nextOwns) : [];
+			return ok(
+				json({
+					ok: true,
+					action,
+					op,
+					worker: w.name,
+					added,
+					removed,
+					claims: { owns: nextOwns, exclusive: nextEx },
+					...(warnings.length ? { claimWarnings: warnings } : {}),
+					nextLegalActions: nextLegal(w),
+				}),
+				{ ok: true, action, op, worker: w.name },
+			);
+		}
+
+		// ── interrupt — pause a live run without releasing its claim ──
+		if (action === "interrupt") {
+			if (w.state === "handed-off")
+				return refuse(action, `${w.name} was handed off to a successor session.`);
+			if (w.handleUnverified)
+				return refuse(action, `${w.name}'s run handle is unresolved; run fleet roster first.`);
+			if (!w.asyncRunId) return refuse(action, `${w.name} has no run id to interrupt.`);
+			const reply = await rpc(pi, "interrupt", { id: w.asyncRunId, index: w.childIndex });
+			if (!reply.ok) {
+				const fault = classify(reply, 20_000);
+				return ok(
+					json({
+						ok: false,
+						action,
+						fault: fault.kind,
+						message: `interrupt failed [${fault.kind}]: ${fault.detail}`,
+					}),
+					{ ok: false, action },
+				);
+			}
+			return ok(
+				json({
+					ok: true,
+					action,
+					worker: w.name,
+					receipt: reply.data,
+					notice:
+						"interrupt pauses the run in place; its claim is unchanged. Use assign to continue or stop/retire to end it.",
+				}),
+				{ ok: true, action, worker: w.name },
+			);
+		}
+
+		// ── stop — direct pi-subagents stop that settles without a queued steer ──
+		if (action === "stop") {
+			if (w.state === "handed-off")
+				return refuse(action, `${w.name} was handed off to a successor session.`);
+			if (w.handleUnverified)
+				return refuse(action, `${w.name}'s run handle is unresolved; run fleet roster first.`);
+			if (!w.asyncRunId) return refuse(action, `${w.name} has no run id to stop.`);
+			if (w.state === "retired") return refuse(action, `${w.name} is already retired.`);
+			const reply = await rpc(pi, "stop", { id: w.asyncRunId, index: w.childIndex });
+			if (!reply.ok) {
+				const fault = classify(reply, 20_000);
+				const rowsNow = await statusRows();
+				const rowNow = rowsNow.find((x) => x.id === w.asyncRunId);
+				const termNow = terminalWorkerState(rowNow?.state);
+				if (termNow !== null) {
+					withdrawClaim(ioRoot(), w);
+					w.state = termNow;
+					roster.save(r);
+					const completed = termNow === "completed" ? await closeCompletedRows(r, [w]) : [];
+					return ok(
+						json({
+							ok: true,
+							action,
+							worker: w.name,
+							state: w.state,
+							ended: true,
+							...(completed.length ? { board: completed } : {}),
+						}),
+						{ ok: true, action, worker: w.name },
+					);
+				}
+				if (stopPendingMessage(reply.error?.message)) {
+					if (pausedRunProcessGone(w.asyncRunId, rowNow?.state)) {
+						withdrawClaim(ioRoot(), w);
+						w.state = "stopped";
+						roster.save(r);
+						return ok(
+							json({
+								ok: true,
+								action,
+								worker: w.name,
+								state: "stopped",
+								settled: true,
+								stopPending: true,
+								stop: { text: reply.error?.message },
+								notice:
+									"the paused runner process has exited, so the worker's guard claim was withdrawn even though pi-subagents' stop proof stayed unknown.",
+							}),
+							{ ok: true, action, worker: w.name },
+						);
+					}
+					w.state = "retiring";
+					roster.save(r);
+					return ok(
+						json({
+							ok: true,
+							action,
+							worker: w.name,
+							state: "retiring",
+							stopPending: true,
+							stop: { text: reply.error?.message },
+						}),
+						{ ok: true, action, worker: w.name },
+					);
+				}
+				return ok(
+					json({
+						ok: false,
+						action,
+						fault: fault.kind,
+						message: `stop failed [${fault.kind}]: ${fault.detail}`,
+					}),
+					{ ok: false, action },
+				);
+			}
+			let rowTerminal = terminalWorkerState(
+				(await statusRows()).find((x) => x.id === w.asyncRunId)?.state,
+			);
+			for (let i = 0; rowTerminal === null && i < 15; i++) {
+				await new Promise((res) => setTimeout(res, 200));
+				rowTerminal = terminalWorkerState(
+					(await statusRows()).find((x) => x.id === w.asyncRunId)?.state,
+				);
+			}
+			if (rowTerminal !== null) {
+				withdrawClaim(ioRoot(), w);
+				w.state = rowTerminal;
+				roster.save(r);
+				const completed = rowTerminal === "completed" ? await closeCompletedRows(r, [w]) : [];
+				return ok(
+					json({
+						ok: true,
+						action,
+						worker: w.name,
+						state: w.state,
+						settled: true,
+						stop: reply.data,
+						...(completed.length ? { board: completed } : {}),
+					}),
+					{ ok: true, action, worker: w.name },
+				);
+			}
+			w.state = "retiring";
+			roster.save(r);
+			return ok(
+				json({
+					ok: true,
+					action,
+					worker: w.name,
+					state: "retiring",
+					stop: reply.data,
+					notice:
+						"stop requested; the claim releases when the run settles (run roster or stop again).",
+				}),
+				{ ok: true, action, worker: w.name },
+			);
+		}
+
+		// ── cancel-steer — remove one queued steering request before consumption ──
+		if (action === "cancel-steer") {
+			const requestId = typeof args.requestId === "string" ? args.requestId.trim() : "";
+			if (!requestId)
+				return refuse(action, "cancel-steer needs requestId — the queued steer's id.");
+			const res = cancelSteerRequest(w.asyncRunId, requestId);
+			if (!res.ok) return refuse(action, res.message);
+			return ok(
+				json({ ok: true, action, worker: w.name, removed: res.removed, message: res.message }),
+				{ ok: true, action, worker: w.name },
+			);
+		}
 
 		// ── steer ──
 		if (action === "steer") {
@@ -1442,6 +2087,9 @@ export default function (pi: ExtensionAPI): void {
 			// `retiring` worker, the gone-run pass over a worker a reboot destroyed) keep
 			// closing rows: no caller can be refused there, and the worker that owns the
 			// row no longer exists to close it.
+			const closeRows = args.closeRows === true;
+			const directStop = args.direct === true;
+			const preBoard: unknown[] = [];
 			const boardSessionNow = boardSession();
 			if (boardSessionNow === undefined) {
 				// No session manager means the board cannot be read at all. Blocking every
@@ -1451,15 +2099,26 @@ export default function (pi: ExtensionAPI): void {
 				// silent.
 				hookLog("fleet", "board-guard-unavailable", { worker: w.name, action });
 			} else {
-				const openRows = await board.openRowsFor(boardSessionNow, w.name);
-				if (openRows.length > 0) {
+				let openRows = await board.openRowsFor(boardSessionNow, w.name);
+				if (openRows.length > 0 && w.state === "completed") {
+					const closed = await closeCompletedRows(r, [w]);
+					preBoard.push(...closed);
+					openRows = await board.openRowsFor(boardSessionNow, w.name);
+				}
+				if (openRows.length > 0 && closeRows) {
+					hookLog("fleet", "retire-close-rows", {
+						worker: w.name,
+						rows: openRows.map((row) => ({ id: row.id, subject: row.subject, status: row.status })),
+						action,
+					});
+				} else if (openRows.length > 0) {
 					return ok(
 						json({
 							ok: false,
 							action,
 							refused: true,
 							worker: w.name,
-							message: openBoardRowsMessage(w.name, openRows),
+							message: `${openBoardRowsMessage(w.name, openRows)} Pass closeRows:true to retire and close them with an audit line, or close the rows yourself first.`,
 							openRows,
 						}),
 						{ ok: false, action, message: "open board rows", openRows },
@@ -1476,7 +2135,7 @@ export default function (pi: ExtensionAPI): void {
 			if (pre.state === "retired") {
 				releaseClaim(ioRoot(), w);
 				roster.save(r);
-				const boardOut = await closeBoardRows(r, [w]);
+				const boardOut = [...preBoard, ...(await closeBoardRows(r, [w]))];
 				return ok(
 					json({
 						ok: true,
@@ -1488,6 +2147,112 @@ export default function (pi: ExtensionAPI): void {
 						notice: "its heap is unassigned; hire a replacement.",
 					}),
 					{ ok: true, action, worker: w.name, ...(boardOut.length ? { board: boardOut } : {}) },
+				);
+			}
+			if (directStop) {
+				const stopReply = await rpc(pi, "stop", { id: w.asyncRunId, index: w.childIndex });
+				let terminal = terminalWorkerState(
+					(await statusRows()).find((x) => x.id === w.asyncRunId)?.state,
+				);
+				for (let i = 0; terminal === null && stopReply.ok && i < 15; i++) {
+					await new Promise((res) => setTimeout(res, 200));
+					terminal = terminalWorkerState(
+						(await statusRows()).find((x) => x.id === w.asyncRunId)?.state,
+					);
+				}
+				if (terminal !== null) {
+					releaseClaim(ioRoot(), w);
+					roster.save(r);
+					const boardOut = [...preBoard, ...(await closeBoardRows(r, [w]))];
+					return ok(
+						json({
+							ok: true,
+							action,
+							worker: w.name,
+							state: "retired",
+							stopped: true,
+							stop: stopReply.ok
+								? stopReply.data
+								: {
+										failed: stopReply.error?.message ?? "unknown",
+										fault: classify(stopReply, 20_000).kind,
+									},
+							...(boardOut.length ? { board: boardOut } : {}),
+							notice:
+								"retired through pi-subagents stop without waiting on a queued steer; claims and leases are released.",
+						}),
+						{ ok: true, action, worker: w.name },
+					);
+				}
+				if (!stopReply.ok) {
+					const fault = classify(stopReply, 20_000);
+					if (stopPendingMessage(stopReply.error?.message)) {
+						const pausedRow = (await statusRows()).find((x) => x.id === w.asyncRunId)?.state;
+						if (pausedRunProcessGone(w.asyncRunId, pausedRow)) {
+							releaseClaim(ioRoot(), w);
+							roster.save(r);
+							const boardOut = [...preBoard, ...(await closeBoardRows(r, [w]))];
+							return ok(
+								json({
+									ok: true,
+									action,
+									worker: w.name,
+									state: "retired",
+									stopped: true,
+									stopPending: true,
+									stop: { text: stopReply.error?.message },
+									...(boardOut.length ? { board: boardOut } : {}),
+									notice:
+										"the paused runner process has exited; retired and released claims and leases even though pi-subagents' stop proof stayed unknown.",
+								}),
+								{ ok: true, action, worker: w.name },
+							);
+						}
+						w.state = "retiring";
+						roster.save(r);
+						const boardOut = closeRows
+							? [...preBoard, ...(await closeBoardRows(r, [w]))]
+							: preBoard;
+						return ok(
+							json({
+								ok: true,
+								action,
+								worker: w.name,
+								state: "retiring",
+								stopped: false,
+								stopPending: true,
+								stop: { text: stopReply.error?.message },
+								...(boardOut.length ? { board: boardOut } : {}),
+								notice:
+									"the stop request was persisted for a paused run; the claim releases on the next roster settle.",
+							}),
+							{ ok: true, action, worker: w.name },
+						);
+					}
+					return ok(
+						json({
+							ok: false,
+							action,
+							fault: fault.kind,
+							message: `direct stop failed [${fault.kind}]: ${fault.detail} — ${w.name} stays ${w.state}.`,
+						}),
+						{ ok: false, action, worker: w.name },
+					);
+				}
+				w.state = "retiring";
+				roster.save(r);
+				return ok(
+					json({
+						ok: true,
+						action,
+						worker: w.name,
+						state: "retiring",
+						stopped: false,
+						stop: stopReply.data,
+						notice:
+							"direct stop requested; the run has not settled yet — re-run retire direct:true or roster to settle and release the claim.",
+					}),
+					{ ok: true, action, worker: w.name },
 				);
 			}
 			w.state = "retiring";
@@ -1512,9 +2277,12 @@ export default function (pi: ExtensionAPI): void {
 			if (post.state === "retired") releaseClaim(ioRoot(), w);
 			else w.state = post.state;
 			roster.save(r);
-			// Only a SETTLED retirement closes board rows: a worker still `retiring` has
-			// not stopped, and the rows it holds may yet be finished by it.
-			const boardOut = post.state === "retired" ? await closeBoardRows(r, [w]) : [];
+			// Settled retirements close rows; an explicit closeRows request also closes
+			// them now when the clock-out steer leaves the worker `retiring`.
+			const boardOut = [
+				...preBoard,
+				...(post.state === "retired" || closeRows ? await closeBoardRows(r, [w]) : []),
+			];
 			return ok(
 				json({
 					ok: true,
@@ -1626,6 +2394,9 @@ export default function (pi: ExtensionAPI): void {
 			// included, and the run could only report the refusal.
 			const carried = resumeClaim(readClaim(ioRoot(), w.name), decl, w.name);
 			if ("error" in carried) return refuse(action, carried.error);
+			const leaseErr = leaseClaimConflict(w.name, carried.exclusive);
+			if (leaseErr) return refuse(action, leaseErr);
+			const warnings = broadClaimWarnings(carried.owns);
 			syncClaim(session, w.name, w.scope, carried.owns, carried.exclusive);
 			// The RPC resume contract (pi-subagents/src/extension/rpc.ts:543) requires a
 			// non-empty `message`; `task` is not a resume parameter. The label names the
@@ -1707,6 +2478,7 @@ export default function (pi: ExtensionAPI): void {
 								: "unmeasured (no status record for the run — the resume attempt decided)",
 					},
 					claims: { owns: w.owns, exclusive: w.exclusive },
+					...(warnings.length ? { claimWarnings: warnings } : {}),
 					authored: w.authored,
 					nextLegalActions: ["roster", "steer", "retire"],
 				}),
@@ -1824,13 +2596,14 @@ export default function (pi: ExtensionAPI): void {
 		name: "fleet",
 		label: "Fleet",
 		description:
-			"Manage the named crew (foreman mode only). Replaces `subagent`: hire/assign/widen/steer/retire/review/roster by WORKER NAME — the tool owns name→run-id, measures idle time, decides warm reuse itself, and enforces one-writer and non-author review rules. hire REQUIRES a name and the CALLING MODEL supplies it: there is no default name pool, and a name is a person's first name (alice, bob), never a label for the work. assign/steer/retire address the name a worker already has, so nothing here renames a worker. `widen` extends a LIVE worker's claim, and only against the supervisor request that run wrote and you answered. `handoff` publishes the crew for a successor session and `adopt` takes a published crew over. ONE crew action per assistant turn: a second fleet call in the same turn is refused.",
+			"Manage the named crew (foreman mode only). Replaces `subagent`: hire/assign/widen/claims/reassign/lease/status/rows/steer/interrupt/stop/cancel-steer/retire/review/roster by WORKER NAME — the tool owns name→run-id, measures idle time, decides warm reuse itself, and enforces one-writer and non-author review rules. hire REQUIRES a name and the CALLING MODEL supplies it: there is no default name pool, and a name is a person's first name (alice, bob), never a label for the work. A terminal name (retired, handed-off, not-resumable) can be reused by a fresh hire, which resets claims and keeps the old record in superseded. claims set|narrow|release edits a live claim; reassign moves owned paths between two workers; lease acquire|renew|release|status manages bounded exclusive tokens alongside lifetime exclusive claims. status gives one compact worker record and rows gives a one-line board summary. interrupt pauses a run, stop settles it directly through pi-subagents without a queued steer, and retire supports direct:true and closeRows:true. One action per assistant turn.",
 		promptSnippet:
-			"Manage the named crew: hire, assign, widen, steer, retire, review, roster, items, handoff, adopt (foreman mode).",
+			"Manage the named crew: hire, assign, widen, claims, reassign, lease, status, rows, steer, interrupt, stop, cancel-steer, retire, review, roster, items, handoff, adopt (foreman mode).",
 		promptGuidelines: [
 			"Use fleet for every crew action; fleet reviews never spawn a fresh worker and fleet decides warm reuse itself.",
 			"A crew crosses sessions only through fleet handoff (publish) then fleet adopt (take over) — adopt refuses while the predecessor session is alive.",
-			"A worker's claim grows only through widen, naming the requestId of its own supervisor request: an approval with no request behind it does not exist.",
+			"A worker's claim grows only through widen, naming the requestId of its own supervisor request: an approval with no request behind it does not exist. Narrow or release paths with claims, reassign paths to another worker, and keep long-lived exclusivity separate from short build/restart/screen-input leases.",
+			"Use status name:<worker> for routine supervision instead of the full roster; retire with closeRows:true only when open rows are deliberately closed with an audit line, or direct:true when a wedged run must be stopped without a queued steer.",
 		],
 		// ONE flat object serves every action, so it declares no `required` name: a
 		// required field here would also reject the five legitimate name-less calls —
@@ -1843,7 +2616,7 @@ export default function (pi: ExtensionAPI): void {
 					ACTIONS.map((a) => Type.Literal(a)),
 					{
 						description:
-							"`roster` carries each worker's state and `reportPath` plus `context` (the CURRENT fill, with contextFill/contextLimit/contextHighWater), `spentTokens` (cumulative spend over every run) and `fatigue` — a SPEND rule, stated in `fatigueBasis` as spentTokens >= 800000: decide warm-or-retire from `context`, never from `spentTokens` or the flag. `retire` releases the worker's claim and refuses while a board row of that worker is still open; a claim bound to a dead session refuses every write, so a run stranded that way is RETIRED and re-dispatched, never steered.",
+							"`roster` returns a compact summary by default and full records with detail:'full': state, scope, context (current fill), spentTokens and fatigue — a SPEND rule, stated in `fatigueBasis` as spentTokens >= 800000, so decide warm-or-retire from `context`, never from spentTokens or the flag. `status` is the small per-worker record: state, currentTool, elapsed, claims, active leases, open board rows, lastReportPath and pendingSteering. `retire` releases the worker's claim and refuses while a board row of that worker is still open unless closeRows:true; a completed run automatically closes its stale open rows. `direct:true` retires through pi-subagents stop without waiting on a queued steer. A claim bound to a dead session refuses every write, so a run stranded that way is RETIRED and re-dispatched, never steered.",
 					},
 				),
 				name: Type.Optional(
@@ -1879,19 +2652,19 @@ export default function (pi: ExtensionAPI): void {
 				reason: Type.Optional(
 					Type.String({
 						description:
-							"widen only — what the worker discovered mid-task and why the paths it needs belong to the work. Required: this is what the record keeps about the extension.",
+							"widen — what the worker discovered mid-task and why the paths it needs belong to the work; lease — optional note recording why the token is taken.",
 					}),
 				),
 				requestId: Type.Optional(
 					Type.String({
 						description:
-							"widen only — the id of the worker's supervisor request that asked for this decision (the requestId in the replyHint you answered). Required: the request on that run's own channel is the proof the approval exists.",
+							"widen — the id of the worker's supervisor request that asked for this decision; cancel-steer — the queued steer request id to remove before the runner consumes it.",
 					}),
 				),
 				exclusive: Type.Optional(
 					Type.Array(Type.String(), {
 						description:
-							"Non-file tokens ('greeter-app','lockscreen','shell-restart'). Single-holder. Pass exactly [\"none\"] when the task touches no exclusive resource: it declares 'no exclusive resource' and is exclusive with nothing.",
+							"Lifetime exclusive claim tokens ('greeter-app','lockscreen','shell-restart'). Single-holder; for short windows use lease tokens such as build, restart or screen-input instead. Pass exactly [\"none\"] when the task touches no exclusive resource.",
 					}),
 				),
 				message: Type.Optional(
@@ -1918,16 +2691,61 @@ export default function (pi: ExtensionAPI): void {
 				from: Type.Optional(
 					Type.String({
 						description:
-							'adopt only — which handoff to take over: "current" (the handoff pointer, the default) or a predecessor session id / sheet file name from ~/.local/pi/foreman/adopt/.',
+							'adopt — which handoff to take over: "current" (the handoff pointer, the default) or a predecessor session id / sheet file name; reassign — the worker giving up the paths.',
+					}),
+				),
+				to: Type.Optional(
+					Type.String({ description: "reassign — the worker taking the owned paths." }),
+				),
+				token: Type.Optional(
+					Type.String({
+						description:
+							"lease — the exclusive resource token to acquire, renew or release (e.g. build, restart, screen-input).",
+					}),
+				),
+				ttlSeconds: Type.Optional(
+					Type.Number({
+						description:
+							"lease acquire/renew — bounded lifetime in seconds (default 300, ceiling 86400).",
 					}),
 				),
 				op: Type.Optional(
 					Type.Union(
-						["add", "update", "list"].map((o) => Type.Literal(o)),
+						[
+							"add",
+							"update",
+							"list",
+							"set",
+							"narrow",
+							"release",
+							"reassign",
+							"acquire",
+							"renew",
+							"status",
+						].map((o) => Type.Literal(o)),
 						{
-							description: "items — add a ledger entry, update one, or list the ledger.",
+							description:
+								"items — add, update or list; claims — set, narrow, release or list; lease — acquire, renew, release, status or list.",
 						},
 					),
+				),
+				detail: Type.Optional(
+					Type.Union(
+						["summary", "full"].map((d) => Type.Literal(d)),
+						{ description: "roster — summary (default, compact) or full records." },
+					),
+				),
+				closeRows: Type.Optional(
+					Type.Boolean({
+						description:
+							"retire — close the worker's open board rows with an audit line instead of refusing.",
+					}),
+				),
+				direct: Type.Optional(
+					Type.Boolean({
+						description:
+							"retire — skip the clock-out steer and settle the run through pi-subagents stop, releasing claims and leases.",
+					}),
 				),
 				itemText: Type.Optional(
 					Type.String({ description: "items add — one line describing the work item." }),
@@ -2358,9 +3176,7 @@ export default function (pi: ExtensionAPI): void {
 	 *  interpolated, so a worker never reads the literal agent type as its own. */
 	function prependProtocol(args: Record<string, unknown>, name: string, taskText: string): string {
 		const scopeArg = typeof args.scope === "string" ? args.scope : "";
-		const first = `read ~/.local/pi/foreman/worker.md and follow it; your name is ${name}, your scope is ${scopeArg}`;
-		const board = `your todo entries are written with your own name first — "${name}: <imperative subject>", e.g. "${name}: extract the shared divider into common/media"`;
-		return `${first}\n${board}\n${taskText}`;
+		return workerBrief({ name, scope: scopeArg, taskText });
 	}
 
 	/**
@@ -2486,10 +3302,25 @@ export default function (pi: ExtensionAPI): void {
 			// reads between calls, and a finished worker left marked live makes the crew view
 			// lag reality (observed live: five finished workers all still reading live).
 			if (!outcome) {
-				if (w.state === "live") {
+				if (w.state === "live" || w.state === "idle") {
 					w.state = "completed";
 					w.lastActivityAt = Date.now();
 					roster.save(r);
+					const boardOut = await closeCompletedRows(r, [w]);
+					const bs = boardSession();
+					const remaining = bs ? await board.openRowsFor(bs, w.name) : [];
+					if (boardOut.length || remaining.length) {
+						pi.sendMessage(
+							{
+								customType: "fleet-board",
+								content: remaining.length
+									? `Crew worker **${w.name}** completed but still owns ${remaining.length} open board ${remaining.length === 1 ? "row" : "rows"}: ${remaining.map((row) => `#${row.id} "${row.subject}"`).join(", ")}. Run \`fleet rows name:"${w.name}"\` or close them before retiring.`
+									: `Crew worker **${w.name}** completed; fleet closed its stale open board rows with the run artifact path.`,
+								display: true,
+							},
+							{ triggerTurn: false },
+						);
+					}
 				}
 				return;
 			}
@@ -2697,6 +3528,43 @@ export default function (pi: ExtensionAPI): void {
 			);
 			if (report.closed.length || report.untouched.length || report.refused.length)
 				out.push(board.render(report));
+		}
+		return out;
+	}
+
+	/** The best report path available for a worker: its roster field, the newest
+	 *  ledger artifact naming it, then the last run's recorded artifact locations. */
+	function reportPathFor(w: roster.Worker, session: string): string | null {
+		if (w.reportPath) return w.reportPath;
+		const ledger = items.listItems(session);
+		for (let i = ledger.length - 1; i >= 0; i--) {
+			const it = ledger[i];
+			if (it.worker === w.name && typeof it.artifact === "string" && it.artifact.trim())
+				return it.artifact.trim();
+		}
+		const last = lastRunOutcome(w.runIds);
+		return last?.artifactsDir ?? last?.outputFile ?? null;
+	}
+
+	async function closeCompletedRows(
+		r: roster.Roster,
+		workers: roster.Worker[],
+	): Promise<unknown[]> {
+		const session = boardSession();
+		if (!session || workers.length === 0) return [];
+		const sidNow = sid(crewCtx ?? {});
+		const emit = (channel: string, payload: unknown): void =>
+			(pi as unknown as { events?: { emit?: (c: string, p: unknown) => void } }).events?.emit?.(
+				channel,
+				payload,
+			);
+		const out: unknown[] = [];
+		for (const w of workers) {
+			const report = await board.closeCompletedWorkerRows(
+				{ name: w.name, reportPath: reportPathFor(w, sidNow) },
+				{ session, sid: sidNow, crew: r.crew, emit },
+			);
+			if (report.closed.length || report.refused.length) out.push(board.renderCompletion(report));
 		}
 		return out;
 	}

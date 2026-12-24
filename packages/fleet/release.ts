@@ -18,6 +18,7 @@
  */
 import { hookLog } from "@tinoy/pi-ext-lib";
 import { readClaim, reclaimClaim } from "@tinoy/pi-io-guard/claims.ts";
+import { releaseWorkerLeases } from "./leases.ts";
 import type { Worker } from "./roster.ts";
 
 /**
@@ -30,8 +31,8 @@ import type { Worker } from "./roster.ts";
  * concurrent release loses rather than clobbering the winner. A worker with no
  * claim record needs nothing: there is no guard-side ownership to withdraw.
  */
-export function releaseClaim(ioRootPath: string, w: Worker): void {
-	w.state = "retired";
+export function withdrawClaim(ioRootPath: string, w: Worker): void {
+	releaseWorkerLeases(w.name);
 	const cur = readClaim(ioRootPath, w.name);
 	if (!cur) return;
 	const res = reclaimClaim(ioRootPath, w.name, cur.generation);
@@ -41,4 +42,9 @@ export function releaseClaim(ioRootPath: string, w: Worker): void {
 		// fail closed, so it is reported rather than retried here.
 		hookLog("fleet", "claim-withdraw-refused", { worker: w.name, reason: res.reason });
 	}
+}
+
+export function releaseClaim(ioRootPath: string, w: Worker): void {
+	w.state = "retired";
+	withdrawClaim(ioRootPath, w);
 }
