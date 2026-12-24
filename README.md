@@ -119,6 +119,7 @@ npm run smoke:local   # the same harness against the same tarball install, no co
 npm run smoke:matrix  # the subset matrix; --local and --case ID
 npm run release:dry   # what the next release would publish (needs an npm login)
 npm run changelog     # git-cliff preview of a changelog
+bash scripts/headless-pi.sh --help  # bounded headless pi helper with isolated HOME/XDG/temp and stubbed desktop tools
 ```
 
 The `check` job runs `typecheck`, `lint`, `check:pack`, `check:caveats` and
