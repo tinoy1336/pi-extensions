@@ -405,6 +405,76 @@ export function stampSheetAdopted(path: string, sheet: Sheet, successorSessionId
 	}
 }
 
+/**
+ * Compact the adopt reply for the default detail level. The full report keeps every
+ * per-worker reuse and roster record; the summary names live workers, warm/reusable
+ * workers inside the reuse window, carried state, anything needing attention and the
+ * full sheet path for the successor to open when it needs the rest.
+ */
+export function compactAdoptionReport(report: Record<string, unknown>): Record<string, unknown> {
+	const adopted = Array.isArray(report.adopted)
+		? (report.adopted as Array<Record<string, unknown>>)
+		: [];
+	const live = adopted
+		.filter((w) => w.state === "live" || w.disposition === "adopted-live")
+		.map((w) => ({
+			name: w.name,
+			state: w.state,
+			asyncRunId: w.asyncRunId,
+			disposition: w.disposition,
+		}));
+	const reuse = Array.isArray(report.reuse)
+		? (report.reuse as Array<{
+				name?: unknown;
+				reuseWindow?: { decision?: unknown; measured?: unknown; window?: unknown };
+				fingerprint?: { decision?: unknown };
+			}>)
+		: [];
+	const warm = reuse
+		.filter((r) => r.reuseWindow?.decision === "warm" && r.fingerprint?.decision !== "mismatch")
+		.map((r) => ({
+			name: r.name,
+			reuseWindow: {
+				decision: r.reuseWindow?.decision,
+				measured: r.reuseWindow?.measured,
+				window: r.reuseWindow?.window,
+			},
+			fingerprint: { decision: r.fingerprint?.decision ?? "unmeasured" },
+		}));
+	const unresolved = Array.isArray(report.unresolved)
+		? (report.unresolved as Array<Record<string, unknown>>)
+		: [];
+	const needsAttention = unresolved.map((u) => ({
+		kind: "unresolved-worker",
+		name: u.name,
+		asyncRunId: u.asyncRunId,
+		reason: u.reason,
+	}));
+	const summary: Record<string, unknown> = {
+		ok: report.ok !== false,
+		action: report.action ?? "adopt",
+		detail: "summary",
+		sheet: report.sheet,
+		sheetVersion: report.sheetVersion,
+		successorIdentity: report.successorIdentity,
+		...(report.pointer ? { pointer: report.pointer } : {}),
+		adoptedLive: live,
+		warmReusable: warm,
+		carried: report.carried ?? {},
+		needsAttention,
+		counts: {
+			adopted: adopted.length,
+			live: live.length,
+			warmReusable: warm.length,
+			needsAttention: needsAttention.length,
+		},
+		detailHint:
+			'pass detail:"full" for the complete per-worker roster, reuse, predecessor, transfer and notice data',
+	};
+	if (report.nextLegalActions !== undefined) summary.nextLegalActions = report.nextLegalActions;
+	return summary;
+}
+
 export type PredecessorVerdict =
 	| { verdict: "alive"; detail: string }
 	| { verdict: "gone"; detail: string }

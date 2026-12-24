@@ -19,7 +19,7 @@
  * process carries the marker, arms the fixed foreman set. The one mode command left
  * is `/foreman-off`, the escape from a session that is already armed.
  */
-import { existsSync, statSync } from "node:fs";
+import { statSync } from "node:fs";
 import { hostname } from "node:os";
 import { basename, join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -1234,6 +1234,9 @@ export default function (pi: ExtensionAPI): void {
 		// reuse-window rule decides whether it may be resumed later.
 		if (action === "adopt") {
 			const from = typeof args.from === "string" ? args.from : undefined;
+			const adoptDetail =
+				typeof args.detail === "string" ? args.detail.trim().toLowerCase() : "summary";
+			const fullDetail = adoptDetail === "full";
 			const resolved = adopt.resolveSheetFile(from);
 			if ("error" in resolved) return refuse(action, resolved.error);
 			const read = adopt.readSheetAt(resolved.path);
@@ -1613,37 +1616,43 @@ export default function (pi: ExtensionAPI): void {
 				// after this adoption began names a newer handoff with its own successor.
 				pointer = adopt.clearPointer(sheetFile);
 			}
-			return ok(
-				json({
-					ok: true,
-					action,
-					sheet: resolved.path,
-					sheetVersion: sheet.version,
-					...(pointer
-						? { pointer: { path: join(adopt.ADOPT_DIR, adopt.POINTER_NAME), ...pointer } }
-						: {}),
-					predecessor: {
-						sessionId: sheet.predecessor.sessionId,
-						sessionFile: expect,
-						liveness: verdict.detail,
-					},
-					adopted: taken,
-					successorIdentity: me,
-					adoptionTransfer: {
-						method: "adopt-session",
-						predecessors: [...predecessorIds],
-						reply: transfer.data,
-					},
-					carried: carriedReport,
-					...(reuseReport.length ? { reuse: reuseReport } : {}),
-					...(refusedCrew.length ? { unresolved: refusedCrew } : {}),
-					notice: taken.length
-						? "adopted by pointer: no worker was restarted, duplicated or signalled, and no resume was attempted. pi-subagents now aliases the predecessor's session ownership to this successor, so adopted runs stay visible in FleetView/inspector and steerable/stoppable without rewriting run records. The sheet's carried todo board and item ledger were materialized into this session; predecessor files were left intact."
-						: "nothing was adopted; the sheet and its pointer are untouched.",
-					nextLegalActions: ["roster", "steer", "assign", "retire", "hire"],
-				}),
-				{ ok: taken.length > 0, action, adopted: taken.length, refused: refusedCrew.length },
-			);
+			const fullReport: Record<string, unknown> = {
+				ok: true,
+				action,
+				sheet: resolved.path,
+				sheetVersion: sheet.version,
+				...(pointer
+					? { pointer: { path: join(adopt.ADOPT_DIR, adopt.POINTER_NAME), ...pointer } }
+					: {}),
+				predecessor: {
+					sessionId: sheet.predecessor.sessionId,
+					sessionFile: expect,
+					liveness: verdict.detail,
+				},
+				adopted: taken,
+				successorIdentity: me,
+				adoptionTransfer: {
+					method: "adopt-session",
+					predecessors: [...predecessorIds],
+					reply: transfer.data,
+				},
+				carried: carriedReport,
+				...(reuseReport.length ? { reuse: reuseReport } : {}),
+				...(refusedCrew.length ? { unresolved: refusedCrew } : {}),
+				notice: taken.length
+					? "adopted by pointer: no worker was restarted, duplicated or signalled, and no resume was attempted. pi-subagents now aliases the predecessor's session ownership to this successor, so adopted runs stay visible in FleetView/inspector and steerable/stoppable without rewriting run records. The sheet's carried todo board and item ledger were materialized into this session; predecessor files were left intact."
+					: "nothing was adopted; the sheet and its pointer are untouched.",
+				nextLegalActions: ["roster", "steer", "assign", "retire", "hire"],
+			};
+			const report = fullDetail
+				? { ...fullReport, detail: "full" }
+				: adopt.compactAdoptionReport(fullReport);
+			return ok(json(report), {
+				ok: taken.length > 0,
+				action,
+				adopted: taken.length,
+				refused: refusedCrew.length,
+			});
 		}
 
 		// ── reassign — move owned paths between two live claims ──
@@ -2948,7 +2957,10 @@ export default function (pi: ExtensionAPI): void {
 				detail: Type.Optional(
 					Type.Union(
 						["summary", "full"].map((d) => Type.Literal(d)),
-						{ description: "roster — summary (default, compact) or full records." },
+						{
+							description:
+								"roster/adopt — summary (default, compact) or full records; adopt summary lists live/reusable workers, carried state, attention and the sheet path.",
+						},
 					),
 				),
 				closeRows: Type.Optional(

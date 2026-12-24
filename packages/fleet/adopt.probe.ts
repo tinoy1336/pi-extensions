@@ -365,6 +365,103 @@ try {
 		JSON.parse(readFileSync(sheetPath, "utf8")).version === 2,
 	);
 
+	// ── compact adopt report ─────────────────────────────────────────────────
+	console.log("compact adopt report");
+	const fullReport = {
+		ok: true,
+		action: "adopt",
+		sheet: "/tmp/adopt/sheet.json",
+		sheetVersion: 2,
+		successorIdentity: "succ-session",
+		pointer: { path: "/tmp/adopt/current.json", cleared: true, reason: "removed" },
+		predecessor: { sessionId: "pred-session", sessionFile: "pred-file", liveness: "gone" },
+		adopted: [
+			{
+				name: "alice",
+				state: "live",
+				asyncRunId: "run-live",
+				disposition: "adopted-live",
+				lastRun: { runId: "run-live", state: "running" },
+			},
+			{
+				name: "bob",
+				state: "completed",
+				asyncRunId: "run-idle",
+				disposition: "adopted-idle",
+				lastRun: { runId: "run-idle", state: "complete" },
+			},
+			{
+				name: "carol",
+				state: "live",
+				asyncRunId: "run-retry",
+				disposition: "already-adopted",
+			},
+		],
+		adoptionTransfer: { method: "adopt-session", predecessors: ["pred-session"] },
+		carried: { board: "seeded", items: "copied" },
+		reuse: [
+			{
+				name: "bob",
+				reuseWindow: { decision: "warm", measured: "30s", window: "10m" },
+				fingerprint: { decision: "match", detail: "long detail", observed: { runId: "run-idle" } },
+				resume: "available",
+			},
+			{
+				name: "dave",
+				reuseWindow: { decision: "warm", measured: "20s", window: "10m" },
+				fingerprint: { decision: "mismatch", detail: "cold", observed: { runId: "run-dave" } },
+				resume: "REFUSED as cold",
+			},
+			{
+				name: "erin",
+				reuseWindow: { decision: "past-window", measured: "1h", window: "10m" },
+				fingerprint: { decision: "unmeasured", detail: "none", observed: null },
+				resume: "not attempted",
+			},
+		],
+		unresolved: [{ name: "frank", asyncRunId: null, reason: "no run record" }],
+		notice: "adopted by pointer",
+		nextLegalActions: ["roster", "steer", "assign", "retire", "hire"],
+	};
+	const compact = adopt.compactAdoptionReport(fullReport);
+	const compactReuse = compact.warmReusable as Array<{ name?: string }>;
+	const compactLive = compact.adoptedLive as Array<{ name?: string }>;
+	check(
+		"compact adopt keeps sheet pointer, successor identity and carried summary",
+		compact.detail === "summary" &&
+			compact.sheet === fullReport.sheet &&
+			compact.sheetVersion === 2 &&
+			compact.successorIdentity === "succ-session" &&
+			(compact.pointer as { cleared?: boolean } | undefined)?.cleared === true &&
+			(compact.carried as { board?: string } | undefined)?.board === "seeded",
+		JSON.stringify({ sheet: compact.sheet, detail: compact.detail }),
+	);
+	check(
+		"compact adopt lists live workers and omits full roster/reuse arrays",
+		compactLive.map((w) => w.name).join(",") === "alice,carol" &&
+			!("adopted" in compact) &&
+			!("reuse" in compact) &&
+			!("adoptionTransfer" in compact),
+		JSON.stringify(compactLive),
+	);
+	check(
+		"compact adopt lists only warm reusable workers inside the reuse window",
+		compactReuse.map((w) => w.name).join(",") === "bob",
+		JSON.stringify(compactReuse),
+	);
+	check(
+		"compact adopt puts unresolved crew in needsAttention",
+		(compact.needsAttention as Array<{ name?: string; reason?: string }>)[0]?.name === "frank" &&
+			(compact.counts as { warmReusable?: number }).warmReusable === 1,
+		JSON.stringify(compact.needsAttention),
+	);
+	check(
+		"compact adopt points at full detail and is smaller than the full report",
+		String(compact.detailHint).includes('detail:"full"') &&
+			JSON.stringify(compact).length < JSON.stringify(fullReport).length,
+		`${JSON.stringify(compact).length} < ${JSON.stringify(fullReport).length}`,
+	);
+
 	console.log("");
 	if (failures > 0) {
 		console.error(`adopt probe failed: ${failures} of ${checks} checks`);

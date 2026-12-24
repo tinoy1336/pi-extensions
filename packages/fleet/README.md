@@ -119,8 +119,12 @@ non-empty conflicting destination refuses adoption and leaves the sheet and poin
 untouched. An already-seeded board marker or an identical destination ledger makes a
 crash-retried adoption idempotent. Adoption appends one `rpiv-todo-state` custom entry to
 the successor branch and emits `rpiv-todo:external-refresh`, then copies the ledger to
-`items-<successorSessionId>.json` while leaving the predecessor's files intact. Board row
-closures written by retire or completion use the same `rpiv-todo-state` custom entry
+`items-<successorSessionId>.json` while leaving the predecessor's files intact. The
+default adopt reply is compact: sheet path and pointer state, successor identity,
+adopted live workers, warm/reusable workers inside the reuse window, a carried
+board/items summary, needs-attention entries, counts and a hint; pass `detail:"full"`
+for the complete per-worker roster, reuse, predecessor, transfer and notice data. Board
+row closures written by retire or completion use the same `rpiv-todo-state` custom entry
 format so replay never ignores them after any custom entry exists.
 
 Run ownership moves through pi-subagents, not by rewriting run files. `fleet adopt` calls
