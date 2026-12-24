@@ -3857,16 +3857,20 @@ export default function (pi: ExtensionAPI): void {
 		};
 	}
 
-	// Artifact stat-check helper (kept here so predicates stay pure).
+	// Artifact stat-check helper (kept here so predicates stay pure). An artifact is
+	// any existing file or directory: a repo root or report folder is a legitimate
+	// path a worker must read, not only a single file.
 	function artifactsOk(paths: unknown): string | null {
 		if (!Array.isArray(paths)) return null;
 		for (const p of paths as string[]) {
+			let stat: ReturnType<typeof statSync>;
 			try {
-				if (!existsSync(p) || !statSync(p).isFile())
-					return `artifacts: '${p}' does not exist — pass a real path or drop it.`;
+				stat = statSync(p);
 			} catch {
 				return `artifacts: '${p}' does not exist — pass a real path or drop it.`;
 			}
+			if (!stat.isFile() && !stat.isDirectory())
+				return `artifacts: '${p}' is neither a file nor a directory — pass a real path or drop it.`;
 		}
 		return null;
 	}
