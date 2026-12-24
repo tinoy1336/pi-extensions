@@ -968,7 +968,11 @@ export default function (pi: ExtensionAPI): void {
 				const text = typeof args.itemText === "string" ? args.itemText.trim() : "";
 				if (!text) return refuse(action, "items add needs itemText — one line naming the item.");
 				const scope = typeof args.scope === "string" ? args.scope.trim() : "";
-				if (!scope) return refuse(action, "items add needs scope — the slice the item belongs to.");
+				if (!scope)
+					return refuse(
+						action,
+						"items add needs scope — pass the scope field (the slice the item belongs to).",
+					);
 				// The claim rules come from the same predicates the crew uses, so the
 				// ledger cannot record a claim the launch path would refuse.
 				const owns = normalizeOwns(Array.isArray(args.owns) ? (args.owns as string[]) : []);

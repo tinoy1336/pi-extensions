@@ -161,6 +161,12 @@ try {
 		missingAssign.includes("does not exist") && missingAssign.includes("not-here-assign"),
 		missingAssign.slice(0, 160).replace(/\n/g, " "),
 	);
+	const missingScope = await call({ action: "items", op: "add", itemText: "missing scope" });
+	check(
+		"items add without scope names the scope field to pass",
+		missingScope.includes("items add needs scope") && missingScope.includes("pass the scope field"),
+		missingScope.slice(0, 180).replace(/\n/g, " "),
+	);
 
 	console.log("");
 	if (failures > 0) {
