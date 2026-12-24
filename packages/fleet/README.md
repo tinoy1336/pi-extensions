@@ -127,8 +127,10 @@ Run ownership moves through pi-subagents, not by rewriting run files. `fleet ado
 its `adopt-session` RPC with the predecessor identities from the sheet and adopted run
 records; pi-subagents records a durable successor-to-predecessor alias consumed by
 `ownerSessionIds`/`ownsRun`, so live and settled adopted workers appear in FleetView and
-the inspector and remain steerable and stoppable. `todo_parent` consults the same alias
-for live adopted workers' board writes.
+the inspector and remain steerable and stoppable. `todo_parent` and pi-subagents' supervisor channel consult the same alias, so a
+live adopted worker's `contact_supervisor` request becomes a pending successor request,
+can be answered through `subagent_reply` (aliased alongside `subagent_status` in the
+foreman tool set), and has its child wait deadline renewed across the transition.
 
 ## Works better with
 

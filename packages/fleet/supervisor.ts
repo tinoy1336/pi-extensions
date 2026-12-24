@@ -2,7 +2,7 @@
  * fleet/supervisor — the READ side of pi-subagents' supervisor channel.
  *
  * A worker that needs a decision writes a request into its run's channel directory and
- * waits for the answer; the foreman answers it through `subagent_supervisor`. That
+ * waits for the answer; the foreman answers it through `subagent_reply`. That
  * request is the only evidence on this machine that a decision exists, so a claim is
  * extended only against one, and the request is what names the run the decision was made
  * for.

@@ -31,7 +31,9 @@ export const MODE_DIR = join(process.env.HOME ?? "/root", ".local/pi/foreman/ros
  * steers. `write` exists only for the foreman's own handoffs and writeoffs.
  * `read` and `image_read` are the two ingestion tools, and they sit adjacent:
  * `image_read` reads the image evidence a worker points at instead of spending
- * a worker run describing it.
+ * a worker run describing it. `subagent_status` and `subagent_reply` read pending
+ * worker questions and answer them; the older `subagent_supervisor` name stays in
+ * the list so a pi-subagents release that still registers it keeps its status.
  */
 export const FOREMAN_TOOLS: readonly string[] = [
 	"fleet",
@@ -47,6 +49,8 @@ export const FOREMAN_TOOLS: readonly string[] = [
 	"canon_remove",
 	"canon_edit",
 	"subagent_supervisor",
+	"subagent_reply",
+	"subagent_status",
 	"ipc",
 ];
 

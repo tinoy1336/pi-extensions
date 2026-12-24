@@ -319,7 +319,7 @@ export default function (pi: ExtensionAPI): void {
 						: "";
 			// Allowed by DEFINITION, never by the activation snapshot. A tool that belongs
 			// in the fourteen but only registered AFTER activation must be admitted, not
-			// filtered away — `subagent_supervisor` does exactly that (observed live: a
+			// filtered away — `subagent_reply`/`subagent_status` do exactly that (observed live: a
 			// re-armed session applied twelve tools and the foreman lost the reply channel
 			// for its workers), and freezing the snapshot would have made that permanent.
 			// What is frozen is the SET DEFINITION; only tools outside it are dropped, which
