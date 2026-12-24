@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Run every package probe that is deterministic and self-contained.
-# The fleet probes include controls.probe.ts for claims, leases, brief rules and status helpers.
+# The fleet probes include adopt.probe.ts for adoption sheet/board/ledger carry-over and
+# controls.probe.ts for claims, leases, brief rules and status helpers.
 #
 # The failure this script exists for: nine check surfaces had accumulated beside the
 # packages and nothing invoked any of them. `npm run typecheck` and `biome` pass while a
@@ -76,6 +77,7 @@ PROBES=(
 	packages/ext-lib/src/neighbour.probe.ts
 	packages/ext-lib/src/system-prompt.probe.ts
 	packages/ext-lib/src/tool-header.probe.ts
+	packages/fleet/adopt.probe.ts
 	packages/fleet/controls.probe.ts
 	packages/fleet/resume.probe.ts
 	packages/fleet/retire.probe.ts

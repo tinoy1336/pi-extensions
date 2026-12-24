@@ -11,12 +11,12 @@
  *
  * The write uses the SAME channel the crew already uses, never a second one. A
  * worker's mutation reaches this board through `todo_parent`, which records it by
- * appending a replay-compatible `todo` toolResult to the foreman session's branch
- * and emitting `rpiv-todo:external-refresh`; the package's own `replayFromBranch`
- * is the authority for what the board holds. So: replay the branch, apply the
- * closure through the package's own PURE reducer, append the result in the same
- * row shape, emit the same refresh event. Nothing here invents a state format, and
- * every row appended this way survives replay exactly as a worker's own row does.
+ * appending a replay-compatible `rpiv-todo-state` custom entry to the foreman
+ * session's branch and emitting `rpiv-todo:external-refresh`; the package's own
+ * `replayFromBranch` is the authority for what the board holds. So: replay the
+ * branch, apply the closure through the package's own PURE reducer, append the
+ * same custom entry, emit the same refresh event. Closures use the custom entry
+ * because replay treats custom entries as authoritative once any exists.
  *
  * In the OTHER direction the same rules answer the retire GUARD: a retirement is
  * refused while the worker still owns open rows, because closing them is exactly
@@ -350,11 +350,203 @@ export function closedDescription(row: BoardRow, plan: RowPlan, retiring: CrewPe
 
 // ── I/O: the branch write ──
 
-/** The session-manager surface this module needs, and no more: the same two
- *  methods `todo_parent` writes the board with. */
+/** The session-manager surface this module needs: branch replay plus the custom
+ *  entry and toolResult seams `todo_parent` and pi sessions already provide. */
 export interface BoardSession {
 	getBranch(): Iterable<unknown>;
+	appendCustomEntry?(customType: string, data: unknown): string | undefined;
 	appendMessage?(message: unknown): void;
+}
+
+/** rpiv-todo's persisted snapshot custom entry type. */
+export const STATE_ENTRY_TYPE = "rpiv-todo-state";
+/** The marker inside an adoption-seeded snapshot's params, used to detect a
+ *  retried adoption without duplicating the board. */
+export const ADOPTION_PARAM_KEY = "fleetAdoption";
+
+/** One persisted rpiv-todo task, validated in the same shape its replay reads. */
+export interface BoardTask {
+	id: number;
+	subject: string;
+	status: string;
+	description?: string;
+	activeForm?: string;
+	owner?: string;
+	blockedBy?: number[];
+	metadata?: Record<string, unknown>;
+}
+
+/** The complete board snapshot carried in an adoption sheet. */
+export interface BoardSnapshot {
+	action: string;
+	params: Record<string, unknown>;
+	tasks: BoardTask[];
+	nextId: number;
+}
+
+const BOARD_STATUSES: readonly string[] = ["pending", "in_progress", "completed", "deleted"];
+
+function cleanBoardTask(raw: unknown): BoardTask | null {
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+	const t = raw as Record<string, unknown>;
+	if (
+		!Number.isSafeInteger(t.id) ||
+		typeof t.subject !== "string" ||
+		typeof t.status !== "string" ||
+		!BOARD_STATUSES.includes(t.status)
+	)
+		return null;
+	if (t.description !== undefined && typeof t.description !== "string") return null;
+	if (t.activeForm !== undefined && typeof t.activeForm !== "string") return null;
+	if (t.owner !== undefined && typeof t.owner !== "string") return null;
+	if (
+		t.blockedBy !== undefined &&
+		(!Array.isArray(t.blockedBy) || !t.blockedBy.every((id) => Number.isSafeInteger(id)))
+	)
+		return null;
+	if (
+		t.metadata !== undefined &&
+		(!t.metadata || typeof t.metadata !== "object" || Array.isArray(t.metadata))
+	)
+		return null;
+	return {
+		id: t.id as number,
+		subject: t.subject,
+		status: t.status,
+		...(t.description !== undefined ? { description: t.description as string } : {}),
+		...(t.activeForm !== undefined ? { activeForm: t.activeForm as string } : {}),
+		...(t.owner !== undefined ? { owner: t.owner as string } : {}),
+		...(t.blockedBy !== undefined ? { blockedBy: [...(t.blockedBy as number[])] } : {}),
+		...(t.metadata !== undefined
+			? { metadata: { ...(t.metadata as Record<string, unknown>) } }
+			: {}),
+	};
+}
+
+/** Validate a board snapshot carried by a sheet. Malformed tasks or nextId make
+ *  the snapshot invalid rather than being silently dropped. */
+export function parseBoardSnapshot(raw: unknown): BoardSnapshot | null {
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+	const r = raw as Record<string, unknown>;
+	if (!Array.isArray(r.tasks) || !Number.isSafeInteger(r.nextId)) return null;
+	const tasks: BoardTask[] = [];
+	for (const item of r.tasks) {
+		const task = cleanBoardTask(item);
+		if (!task) return null;
+		tasks.push(task);
+	}
+	const action = typeof r.action === "string" && r.action.trim() ? r.action.trim() : "update";
+	const params =
+		r.params && typeof r.params === "object" && !Array.isArray(r.params)
+			? { ...(r.params as Record<string, unknown>) }
+			: {};
+	return { action, params, tasks, nextId: r.nextId as number };
+}
+
+/** Replay this session's branch into a complete snapshot, tombstones and nextId
+ *  included. Null when rpiv-todo is not installed. */
+export async function snapshotBoard(session: BoardSession): Promise<BoardSnapshot | null> {
+	if (!(await warmBoard()) || !board) return null;
+	const state = board.replayFromBranch({ sessionManager: session });
+	const tasks: BoardTask[] = [];
+	for (const raw of (state.tasks ?? []) as unknown[]) {
+		const task = cleanBoardTask(raw);
+		if (task) tasks.push(task);
+	}
+	const nextId =
+		typeof state.nextId === "number" && Number.isSafeInteger(state.nextId)
+			? state.nextId
+			: tasks.reduce((max, task) => Math.max(max, task.id), 0) + 1;
+	return { action: "update", params: { by: "fleet handoff" }, tasks, nextId };
+}
+
+/** True when this branch already carries an adoption-seeded board snapshot for
+ *  the named sheet and predecessor, so a retried adopt does not append a second. */
+export function boardAdoptionPresent(
+	session: BoardSession,
+	sheetFile: string,
+	predecessorSessionId: string,
+): boolean {
+	for (const entry of session.getBranch() ?? []) {
+		const e = entry as {
+			type?: string;
+			customType?: string;
+			data?: { params?: Record<string, unknown> };
+		};
+		if (e.type !== "custom" || e.customType !== STATE_ENTRY_TYPE) continue;
+		const mark = e.data?.params?.[ADOPTION_PARAM_KEY] as
+			| { sheet?: unknown; predecessor?: unknown }
+			| undefined;
+		if (mark?.sheet === sheetFile && mark?.predecessor === predecessorSessionId) return true;
+	}
+	return false;
+}
+
+export interface SeedBoardResult {
+	seeded: boolean;
+	already: boolean;
+	reason?: string;
+}
+
+/** The replay-compatible custom-entry payload for an adopted board snapshot;
+ *  the adoption marker in params makes a crash retry detect the seeded board. */
+export function boardSeedPayload(
+	snapshot: BoardSnapshot,
+	meta: { predecessorSessionId: string; sheetFile: string },
+): Record<string, unknown> {
+	return {
+		action: snapshot.action,
+		params: {
+			...snapshot.params,
+			[ADOPTION_PARAM_KEY]: {
+				predecessor: meta.predecessorSessionId,
+				sheet: meta.sheetFile,
+			},
+		},
+		tasks: snapshot.tasks,
+		nextId: snapshot.nextId,
+	};
+}
+
+/** Append one replay-compatible rpiv-todo-state custom entry carrying the adopted
+ *  snapshot. The marker in params makes a crash-retry idempotent. */
+export async function seedBoard(
+	session: BoardSession,
+	snapshot: BoardSnapshot,
+	meta: { predecessorSessionId: string; sheetFile: string },
+): Promise<SeedBoardResult> {
+	if (snapshot.tasks.length === 0 && snapshot.nextId <= 1) {
+		return { seeded: false, already: false };
+	}
+	if (boardAdoptionPresent(session, meta.sheetFile, meta.predecessorSessionId)) {
+		return { seeded: false, already: true };
+	}
+	if (typeof session.appendCustomEntry !== "function") {
+		return {
+			seeded: false,
+			already: false,
+			reason:
+				"this session manager has no appendCustomEntry: the carried board snapshot cannot be seeded",
+		};
+	}
+	session.appendCustomEntry(STATE_ENTRY_TYPE, boardSeedPayload(snapshot, meta));
+	return { seeded: true, already: false };
+}
+
+export function appendBoardWrite(
+	session: BoardSession,
+	details: Record<string, unknown>,
+	fallback: unknown,
+): boolean {
+	if (typeof session.appendCustomEntry === "function") {
+		session.appendCustomEntry(STATE_ENTRY_TYPE, details);
+		return true;
+	}
+	if (typeof session.appendMessage === "function") {
+		session.appendMessage(fallback);
+		return true;
+	}
+	return false;
 }
 
 export interface BoardCtx {
@@ -444,9 +636,9 @@ export async function closeRetiredWorkerRows(
 	}
 	if (report.closed.length === 0) return report;
 
-	// The durable record: one replay-compatible `todo` toolResult carrying the
-	// accumulated board, exactly the shape the crew's own proxy appends. One row
-	// per retirement, so the live view moves once.
+	// The durable record: one replay-compatible `rpiv-todo-state` custom entry
+	// carrying the accumulated board. rpiv-todo replay prefers custom entries over
+	// toolResult snapshots once any exists, so closures use the same seam as adopt.
 	const details = {
 		action: "update",
 		params: { ids: report.closed.map((c) => c.id), status: "completed", by: "fleet retirement" },
@@ -454,7 +646,7 @@ export async function closeRetiredWorkerRows(
 		nextId: next.nextId,
 	};
 	try {
-		ctx.session.appendMessage?.({
+		report.appended = appendBoardWrite(ctx.session, details, {
 			role: "toolResult",
 			toolCallId: `fleet-board-${Date.now()}-${process.pid}`,
 			toolName: "todo",
@@ -463,7 +655,6 @@ export async function closeRetiredWorkerRows(
 			isError: false,
 			timestamp: Date.now(),
 		});
-		report.appended = true;
 	} catch {
 		/* the report says whether the durable write landed */
 	}
@@ -565,7 +756,7 @@ export async function closeCompletedWorkerRows(
 		nextId: next.nextId,
 	};
 	try {
-		ctx.session.appendMessage?.({
+		report.appended = appendBoardWrite(ctx.session, details, {
 			role: "toolResult",
 			toolCallId: `fleet-complete-${Date.now()}-${process.pid}`,
 			toolName: "todo",
@@ -574,7 +765,6 @@ export async function closeCompletedWorkerRows(
 			isError: false,
 			timestamp: Date.now(),
 		});
-		report.appended = true;
 	} catch {
 		/* the report says whether the durable write landed */
 	}

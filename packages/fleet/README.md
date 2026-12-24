@@ -110,6 +110,26 @@ refuse reuse. Every generated worker brief now carries the bounded-command rule,
 read/grep file-tool rule, the no-home-scan rule and the test-isolation rule for stubbing
 `xdg-open`, `notify-send`, `systemctl` and route/socket clients.
 
+**Adoption carries board and ledger state.** `fleet handoff` writes sheet version 2 with
+the crew plus the complete rpiv-todo board snapshot (tasks including tombstones, `nextId`,
+`blockedBy`, metadata and owners) and the foreman item ledger snapshot. `fleet adopt`
+reads version 1 sheets too (reporting that no carry data exists), validates every carried
+task and item, and preflights the successor's board and ledger before any mutation: a
+non-empty conflicting destination refuses adoption and leaves the sheet and pointer
+untouched. An already-seeded board marker or an identical destination ledger makes a
+crash-retried adoption idempotent. Adoption appends one `rpiv-todo-state` custom entry to
+the successor branch and emits `rpiv-todo:external-refresh`, then copies the ledger to
+`items-<successorSessionId>.json` while leaving the predecessor's files intact. Board row
+closures written by retire or completion use the same `rpiv-todo-state` custom entry
+format so replay never ignores them after any custom entry exists.
+
+Run ownership moves through pi-subagents, not by rewriting run files. `fleet adopt` calls
+its `adopt-session` RPC with the predecessor identities from the sheet and adopted run
+records; pi-subagents records a durable successor-to-predecessor alias consumed by
+`ownerSessionIds`/`ownsRun`, so live and settled adopted workers appear in FleetView and
+the inspector and remain steerable and stoppable. `todo_parent` consults the same alias
+for live adopted workers' board writes.
+
 ## Works better with
 
 | Neighbour | You gain | You lose without it | Install |

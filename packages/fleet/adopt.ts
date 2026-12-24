@@ -19,13 +19,14 @@
  * names, and by nothing else: the handoff branch is re-runnable, so a pointer written
  * after this adoption began belongs to whoever it names and must survive.
  *
- * This module is the ONE writer of a run record, and it writes exactly one field:
- * `sessionId`, the parent session FILE PATH that pi-subagents stamps at launch and
- * compares on every control surface (resume, steer, stop, status). Re-stamping it is
- * a deliberate verb — `fleet adopt` — never a loosened guard, so a genuine
- * cross-session mistake still gets the honest refusal. Writes are atomic
- * (temp + rename) and only ever apply to a record that still carries the predecessor
- * identity the sheet recorded.
+ * Run ownership transfer belongs to pi-subagents: `fleet adopt` calls its
+ * `adopt-session` RPC, which records a durable successor→predecessor alias so live
+ * and settled adopted runs stay visible and steerable without rewriting run
+ * records. This module writes no pi-subagents file.
+ *
+ * Sheet version 2 also carries the predecessor's complete rpiv-todo board
+ * snapshot (tasks including tombstones and nextId) and the foreman item ledger.
+ * Version 1 sheets remain readable and adopt reports the missing carry data.
  */
 import {
 	mkdirSync,
@@ -37,13 +38,16 @@ import {
 } from "node:fs";
 import { hostname } from "node:os";
 import { join } from "node:path";
-import { prefixRows, type RunOutcome, type RunRecord, readRunRecord } from "./status.ts";
+import { type BoardSnapshot, parseBoardSnapshot } from "./board.ts";
+import { type LedgerSnapshot, parseLedgerSnapshot } from "./items.ts";
+import { prefixRows, type RunOutcome, readRunRecord } from "./status.ts";
 
 export const ADOPT_DIR = join(process.env.HOME ?? "/root", ".local/pi/foreman/adopt");
 /** The pointer file names the handoff in flight; it is deleted last, so a crash
  *  mid-adoption is re-runnable and never double-claims. */
 export const POINTER_NAME = "current.json";
-const SHEET_VERSION = 1;
+export const SHEET_VERSION = 2;
+const READABLE_SHEET_VERSIONS = [1, 2];
 
 /** The prefix fingerprint recorded at handoff: the bytes the worker's own process
  *  was sending, from the house cache log. It is what makes the reuse decision a
@@ -99,6 +103,11 @@ export interface Sheet {
 	writtenAt: number;
 	predecessor: PredecessorIdentity;
 	crew: SheetWorker[];
+	/** The predecessor's complete rpiv-todo board snapshot (tasks including
+	 *  tombstones and nextId). Null for a v1 sheet or an absent neighbour. */
+	board: BoardSnapshot | null;
+	/** The predecessor's foreman item ledger contents. Null for a v1 sheet. */
+	items: LedgerSnapshot | null;
 	/** Stamped back by the successor that consumed the sheet. */
 	adoptedAt?: number;
 	adoptedBy?: string;
@@ -296,6 +305,16 @@ export function parseSheet(raw: unknown): Sheet | null {
 				: null,
 		});
 	}
+	let board: BoardSnapshot | null = null;
+	if (r.board !== undefined && r.board !== null) {
+		board = parseBoardSnapshot(r.board);
+		if (!board) return null;
+	}
+	let ledgerSnapshot: LedgerSnapshot | null = null;
+	if (r.items !== undefined && r.items !== null) {
+		ledgerSnapshot = parseLedgerSnapshot(r.items);
+		if (!ledgerSnapshot) return null;
+	}
 	return {
 		version: typeof r.version === "number" ? r.version : 0,
 		writtenAt: typeof r.writtenAt === "number" ? r.writtenAt : 0,
@@ -308,6 +327,8 @@ export function parseSheet(raw: unknown): Sheet | null {
 			hostname: typeof p.hostname === "string" ? p.hostname : "",
 		},
 		crew,
+		board,
+		items: ledgerSnapshot,
 		...(typeof r.adoptedAt === "number" ? { adoptedAt: r.adoptedAt } : {}),
 		...(str(r.adoptedBy) ? { adoptedBy: str(r.adoptedBy) as string } : {}),
 	};
@@ -352,9 +373,9 @@ export function readSheetAt(path: string): { sheet: Sheet } | { error: string } 
 		return {
 			error: `the adoption sheet ${path} is not a well-formed sheet (version, predecessor.sessionId and crew are required).`,
 		};
-	if (sheet.version !== SHEET_VERSION) {
+	if (!READABLE_SHEET_VERSIONS.includes(sheet.version)) {
 		return {
-			error: `the adoption sheet ${path} carries version ${sheet.version}; this fleet writes and reads version ${SHEET_VERSION}.`,
+			error: `the adoption sheet ${path} carries version ${sheet.version}; this fleet reads versions ${READABLE_SHEET_VERSIONS.join(" and ")} and writes version ${SHEET_VERSION}.`,
 		};
 	}
 	return { sheet };
@@ -486,80 +507,6 @@ export function predecessorVerdict(sheet: Sheet, thisHost = hostname()): Predece
 		verdict: "alive",
 		detail: `pid ${p.pid} is alive with the same start identity (${identity})`,
 	};
-}
-
-export type RestampResult =
-	| {
-			ok: true;
-			changed: boolean;
-			written: string[];
-			skipped: string[];
-			before: string;
-			after: string;
-	  }
-	| { ok: false; reason: string };
-
-/**
- * Re-stamp ONE settled run's parent-session identity from the predecessor's string to
- * the successor's. `expect` is the sheet's recorded predecessor identity: a record
- * that no longer carries it was re-stamped by someone else (or never belonged here),
- * and the refusal is what keeps this verb from becoming a blanket rewrite.
- */
-export function restampParentSession(
-	record: RunRecord,
-	expect: string,
-	next: string,
-): RestampResult {
-	if (!record.sessionId)
-		return { ok: false, reason: `${record.statusPath} carries no sessionId to re-stamp` };
-	if (record.sessionId !== expect) {
-		return {
-			ok: false,
-			reason: `run ${record.runId} is stamped '${record.sessionId}', not the predecessor identity the sheet records ('${expect}') — refusing to re-stamp a record that does not belong to this handoff`,
-		};
-	}
-	if (record.sessionId === next)
-		return { ok: true, changed: false, written: [], skipped: [], before: expect, after: next };
-	const written: string[] = [];
-	const skipped: string[] = [];
-	for (const path of [record.statusPath, record.resultPath, record.runIndexPath]) {
-		let raw: Record<string, unknown>;
-		try {
-			raw = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
-		} catch {
-			skipped.push(path);
-			continue;
-		}
-		if (raw.sessionId === undefined) {
-			skipped.push(path);
-			continue;
-		}
-		if (raw.sessionId !== expect) {
-			return {
-				ok: false,
-				reason: `${path} is stamped '${String(raw.sessionId)}', not the predecessor identity ('${expect}') — refusing a partial re-stamp`,
-			};
-		}
-		try {
-			writeJsonAtomic(path, { ...raw, sessionId: next });
-			written.push(path);
-		} catch (e) {
-			return { ok: false, reason: `could not write ${path}: ${String(e)}` };
-		}
-	}
-	return { ok: true, changed: written.length > 0, written, skipped, before: expect, after: next };
-}
-
-/** The reason a settled run's re-stamp is durable while a live one's is not. */
-export function restampDurability(state: string | null): { durable: boolean; note: string } {
-	const st = (state ?? "").toLowerCase();
-	if (st === "running" || st === "queued" || st === "pending") {
-		return {
-			durable: false,
-			note: "the run is live and owns its own status record: it rewrites that file as it works, so a native re-stamp now would be transient — and a live worker is adopted by pointer, never resumed, so nothing needs the stamp yet",
-		};
-	}
-	return { durable: true, note: "the run has settled and no longer writes its record" };
 }
 
 /**

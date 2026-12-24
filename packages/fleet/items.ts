@@ -88,6 +88,133 @@ export function loadLedger(sessionId: string): Ledger {
 	return { sessionId, nextId: 1, items: [] };
 }
 
+/** A ledger's carried contents: the items and the next free id, without the
+ *  session id that names the file. */
+export interface LedgerSnapshot {
+	nextId: number;
+	items: Item[];
+}
+
+function cleanItem(raw: unknown): Item | null {
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+	const r = raw as Record<string, unknown>;
+	if (
+		typeof r.id !== "string" ||
+		!r.id.trim() ||
+		typeof r.text !== "string" ||
+		typeof r.scope !== "string" ||
+		typeof r.state !== "string" ||
+		!STATES.includes(r.state as ItemState)
+	)
+		return null;
+	if (!r.claims || typeof r.claims !== "object" || Array.isArray(r.claims)) return null;
+	const claims = r.claims as Record<string, unknown>;
+	if (
+		!Array.isArray(claims.owns) ||
+		!claims.owns.every((v) => typeof v === "string") ||
+		!Array.isArray(claims.exclusive) ||
+		!claims.exclusive.every((v) => typeof v === "string")
+	)
+		return null;
+	if (claims.exclusiveDeclared !== undefined && typeof claims.exclusiveDeclared !== "boolean")
+		return null;
+	for (const field of ["worker", "provenance", "artifact"] as const) {
+		if (r[field] !== undefined && typeof r[field] !== "string") return null;
+	}
+	for (const field of ["startedTurns", "requests", "createdAt", "updatedAt"] as const) {
+		if (r[field] !== undefined && (typeof r[field] !== "number" || !Number.isFinite(r[field])))
+			return null;
+	}
+	if (typeof r.createdAt !== "number" || typeof r.updatedAt !== "number") return null;
+	return {
+		id: r.id,
+		text: r.text,
+		scope: r.scope,
+		...(r.worker !== undefined ? { worker: r.worker as string } : {}),
+		state: r.state as ItemState,
+		claims: {
+			owns: [...(claims.owns as string[])],
+			exclusive: [...(claims.exclusive as string[])],
+			...(claims.exclusiveDeclared ? { exclusiveDeclared: true } : {}),
+		},
+		...(r.provenance !== undefined ? { provenance: r.provenance as string } : {}),
+		...(r.artifact !== undefined ? { artifact: r.artifact as string } : {}),
+		...(r.startedTurns !== undefined ? { startedTurns: r.startedTurns as number } : {}),
+		...(r.requests !== undefined ? { requests: r.requests as number } : {}),
+		createdAt: r.createdAt,
+		updatedAt: r.updatedAt,
+	};
+}
+
+/** Validate a ledger snapshot carried by a sheet. Any malformed item makes the
+ *  snapshot invalid rather than silently dropping bookkeeping records. */
+export function parseLedgerSnapshot(raw: unknown): LedgerSnapshot | null {
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+	const r = raw as Record<string, unknown>;
+	if (!Number.isSafeInteger(r.nextId) || (r.nextId as number) < 1 || !Array.isArray(r.items))
+		return null;
+	const items: Item[] = [];
+	for (const entry of r.items) {
+		const item = cleanItem(entry);
+		if (!item) return null;
+		items.push(item);
+	}
+	return { nextId: r.nextId as number, items };
+}
+
+/** The current session's ledger as a validated, detached snapshot. */
+export function snapshotLedger(sessionId: string): LedgerSnapshot {
+	const ledger = loadLedger(sessionId);
+	const items: Item[] = [];
+	for (const raw of ledger.items) {
+		const item = cleanItem(raw);
+		if (item) items.push(item);
+	}
+	return { nextId: ledger.nextId, items };
+}
+
+export function sameLedgerSnapshot(a: LedgerSnapshot, b: LedgerSnapshot): boolean {
+	return JSON.stringify(a) === JSON.stringify(b);
+}
+
+export type LedgerCopyResult =
+	| { ok: true; written: boolean; already: boolean; skipped: boolean }
+	| { ok: false; reason: string };
+
+/**
+ * Copy a ledger snapshot to the successor session's own file. The predecessor's
+ * file is left untouched for its normal age prune. An identical destination is
+ * the crash-retry case and reports `already`; a different non-empty destination
+ * is a conflict and writes nothing.
+ */
+export function copyLedger(
+	fromSessionId: string,
+	toSessionId: string,
+	snapshot?: LedgerSnapshot,
+): LedgerCopyResult {
+	if (!toSessionId.trim()) return { ok: false, reason: "successor session id is empty" };
+	const carried = snapshot ?? snapshotLedger(fromSessionId);
+	if (carried.items.length === 0 && carried.nextId <= 1) {
+		return { ok: true, written: false, already: false, skipped: true };
+	}
+	const existing = snapshotLedger(toSessionId);
+	if (existing.items.length === 0 && existing.nextId <= 1) {
+		saveLedger({
+			sessionId: toSessionId,
+			nextId: carried.nextId,
+			items: carried.items.map((item) => cleanItem(item) as Item),
+		});
+		return { ok: true, written: true, already: false, skipped: false };
+	}
+	if (sameLedgerSnapshot(existing, carried)) {
+		return { ok: true, written: false, already: true, skipped: false };
+	}
+	return {
+		ok: false,
+		reason: `the successor ledger ${ledgerPath(toSessionId)} already holds ${existing.items.length} item(s), which differ from the ${carried.items.length} carried by the sheet — refusing to overwrite`,
+	};
+}
+
 /** Atomic: a ledger half-written is a ledger that lost items. */
 export function saveLedger(ledger: Ledger): void {
 	mkdirSync(ITEMS_DIR, { recursive: true });

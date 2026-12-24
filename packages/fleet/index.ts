@@ -70,6 +70,7 @@ import {
 	normalizeRuns,
 	prefixRows,
 	type RunOutcome,
+	type RunRecord,
 	type RunRow,
 	readRunRecord,
 	resumeFailureKind,
@@ -106,6 +107,10 @@ interface Ctx {
 		getSessionFile?: () => string | undefined;
 		/** Context entries on the active branch — sizes the mid-session re-bill. */
 		buildContextEntries?: () => unknown[];
+		/** Branch and custom-entry seams used by board snapshot/seed and closure writes. */
+		getBranch?: () => Iterable<unknown>;
+		appendCustomEntry?: (customType: string, data: unknown) => string | undefined;
+		appendMessage?: (message: unknown) => void;
 	};
 	ui?: {
 		notify?: (message: string, level?: "info" | "warning" | "error") => void;
@@ -1097,6 +1102,9 @@ export default function (pi: ExtensionAPI): void {
 			const identity = sessionIdentity(ctx);
 			const pid = process.pid;
 			const startIdentity = adopt.processStartIdentity(pid);
+			const handoffSession = ctx.sessionManager as unknown as board.BoardSession;
+			const boardSnapshot = await board.snapshotBoard(handoffSession);
+			const ledgerSnapshot = items.snapshotLedger(session);
 			const crewOut = r.crew.map((w) => {
 				const row = rows.find((x) => x.id === w.asyncRunId);
 				const rec = w.asyncRunId ? readRunRecord(w.asyncRunId) : null;
@@ -1139,7 +1147,7 @@ export default function (pi: ExtensionAPI): void {
 				};
 			});
 			const sheet: adopt.Sheet = {
-				version: 1,
+				version: adopt.SHEET_VERSION,
 				writtenAt: Date.now(),
 				predecessor: {
 					sessionId: session,
@@ -1149,6 +1157,8 @@ export default function (pi: ExtensionAPI): void {
 					hostname: hostname(),
 				},
 				crew: crewOut,
+				board: boardSnapshot,
+				items: ledgerSnapshot,
 			};
 			const path = adopt.writeSheet(sheet);
 			adopt.writePointer(basename(path), session, crewOut.length);
@@ -1196,20 +1206,28 @@ export default function (pi: ExtensionAPI): void {
 							? { sys: w.prefix.sys, tools: w.prefix.tools, nTools: w.prefix.nTools }
 							: null,
 					})),
+					carried: {
+						board: boardSnapshot
+							? { tasks: boardSnapshot.tasks.length, nextId: boardSnapshot.nextId }
+							: { tasks: null, nextId: null, note: "rpiv-todo board unavailable at handoff" },
+						items: { count: ledgerSnapshot.items.length, nextId: ledgerSnapshot.nextId },
+						sheetVersion: sheet.version,
+					},
 					notice:
-						"published only — nothing was signalled, resumed or restarted. The successor takes the crew with fleet action 'adopt' (from:\"current\"); adoption refuses while THIS session is still alive (it waits for this session first), so clock out afterwards.",
+						"published only — nothing was signalled, resumed or restarted. The sheet carries the crew, the complete rpiv-todo board snapshot (tombs and nextId included) and the item ledger. The successor takes them with fleet action 'adopt' (from:\"current\"); adoption refuses while THIS session is still alive (it waits for this session first), so clock out afterwards.",
 				}),
 				{ ok: true, action, sheet: path, crew: crewOut.length },
 			);
 		}
 
 		// ── adopt — the successor takes the published crew over ──
-		// Explicit, never implicit: this verb re-stamps the parent-session identity on
-		// each adopted run, which is what makes a foreign crew addressable. It refuses
-		// while the predecessor is demonstrably alive, adopts a LIVE worker by pointer
-		// (never resumed, never restarted) and resumes nothing: an idle worker is
-		// transferred with its reuse verdict stated, and the fleet's own reuse-window
-		// rule decides whether it may be resumed later.
+		// Explicit, never implicit: this verb transfers each adopted run to the
+		// successor's pi-subagents ownership (an alias, never a status rewrite) and
+		// materializes the carried rpiv-todo board snapshot and item ledger. It
+		// refuses while the predecessor is demonstrably alive, adopts a LIVE worker
+		// by pointer (never resumed, never restarted) and resumes nothing: an idle
+		// worker is transferred with its reuse verdict stated, and the fleet's own
+		// reuse-window rule decides whether it may be resumed later.
 		if (action === "adopt") {
 			const from = typeof args.from === "string" ? args.from : undefined;
 			const resolved = adopt.resolveSheetFile(from);
@@ -1217,6 +1235,7 @@ export default function (pi: ExtensionAPI): void {
 			const read = adopt.readSheetAt(resolved.path);
 			if ("error" in read) return refuse(action, read.error);
 			const sheet = read.sheet;
+			const sheetFile = basename(resolved.path);
 			const me = sessionIdentity(ctx);
 			const expect = sheet.predecessor.sessionFile ?? sheet.predecessor.sessionId;
 			if (
@@ -1255,10 +1274,69 @@ export default function (pi: ExtensionAPI): void {
 			}
 			if (!sheet.crew.length)
 				return refuse(action, `the sheet ${resolved.path} publishes no crew members to adopt.`);
+
+			// ── preflight carried state before anything mutates ──
+			const successorSession = ctx.sessionManager as unknown as board.BoardSession | undefined;
+			const carriedBoard = sheet.board;
+			const carriedItems = sheet.items;
+			let boardPlan: "none" | "empty" | "seed" | "already" = "none";
+			if (carriedBoard) {
+				if (carriedBoard.tasks.length === 0 && carriedBoard.nextId <= 1) {
+					boardPlan = "empty";
+				} else if (!successorSession || typeof successorSession.getBranch !== "function") {
+					return refuse(
+						action,
+						"refused: this session exposes no branch manager, so the carried todo board cannot be inspected or seeded. Nothing was adopted.",
+					);
+				} else if (
+					board.boardAdoptionPresent(successorSession, sheetFile, sheet.predecessor.sessionId)
+				) {
+					boardPlan = "already";
+				} else {
+					const destBoard = await board.snapshotBoard(successorSession);
+					if (destBoard === null) {
+						return refuse(
+							action,
+							`refused: the sheet carries ${carriedBoard.tasks.length} todo board task(s), but @juicesharp/rpiv-todo is not installed in this session to seed them. Nothing was adopted.`,
+						);
+					}
+					if (destBoard.tasks.length > 0 || destBoard.nextId > 1) {
+						return refuse(
+							action,
+							`refused: this session already has ${destBoard.tasks.length} todo board task(s) and the sheet carries ${carriedBoard.tasks.length} from ${sheet.predecessor.sessionId}. Nothing was adopted; clear or resolve this session's board first, then retry adopt.`,
+						);
+					}
+					boardPlan = "seed";
+				}
+			}
+			let itemsPlan: "none" | "empty" | "copy" | "already" = "none";
+			if (carriedItems) {
+				if (carriedItems.items.length === 0 && carriedItems.nextId <= 1) {
+					itemsPlan = "empty";
+				} else {
+					const destItems = items.snapshotLedger(session);
+					if (destItems.items.length === 0 && destItems.nextId <= 1) {
+						itemsPlan = "copy";
+					} else if (items.sameLedgerSnapshot(destItems, carriedItems)) {
+						itemsPlan = "already";
+					} else {
+						return refuse(
+							action,
+							`refused: this session's ledger ${items.ledgerPath(session)} already holds ${destItems.items.length} item(s), differing from the ${carriedItems.items.length} carried by the sheet. Nothing was adopted; resolve this session's ledger first, then retry adopt.`,
+						);
+					}
+				}
+			}
+
 			const windowMs = loadWindowMs();
-			const taken: Array<Record<string, unknown>> = [];
+			const planned: Array<{
+				sw: adopt.SheetWorker;
+				rec: RunRecord | null;
+				live: boolean;
+				already: boolean;
+				existing?: roster.Worker;
+			}> = [];
 			const refusedCrew: Array<{ name: string; asyncRunId: string | null; reason: string }> = [];
-			const reuseReport: unknown[] = [];
 			for (const sw of sheet.crew) {
 				// A sheet is read from disk and may be hand-edited, and its name is the same
 				// handoff filename component a hired name is, so it passes the same shape rule
@@ -1271,7 +1349,19 @@ export default function (pi: ExtensionAPI): void {
 					});
 					continue;
 				}
-				if (roster.find(r, sw.name)) {
+				const existing = roster.find(r, sw.name);
+				if (existing) {
+					// Crash-retry idempotency: this exact sheet already adopted this worker.
+					if (existing.adoptedFrom?.sheet === sheetFile && existing.asyncRunId === sw.asyncRunId) {
+						planned.push({
+							sw,
+							rec: sw.asyncRunId ? readRunRecord(sw.asyncRunId) : null,
+							live: existing.state === "live",
+							already: true,
+							existing,
+						});
+						continue;
+					}
 					refusedCrew.push({
 						name: sw.name,
 						asyncRunId: sw.asyncRunId,
@@ -1297,35 +1387,150 @@ export default function (pi: ExtensionAPI): void {
 					continue;
 				}
 				const runState = (rec.state ?? "").toLowerCase();
-				const live = runState === "running" || runState === "queued" || runState === "pending";
-				const durability = adopt.restampDurability(rec.state);
-				let stamp: adopt.RestampResult | null = null;
-				if (live) {
-					// A running worker is adopted by POINTER: it is not resumed, not
-					// restarted and not duplicated, and its status record is left alone
-					// because the process that is running owns that file.
-					stamp = {
+				planned.push({
+					sw,
+					rec,
+					live: runState === "running" || runState === "queued" || runState === "pending",
+					already: false,
+				});
+			}
+
+			if (planned.length === 0) {
+				return ok(
+					json({
 						ok: true,
-						changed: false,
-						written: [],
-						skipped: [rec.statusPath],
-						before: expect,
-						after: me,
-					};
-				} else {
-					stamp = adopt.restampParentSession(rec, expect, me);
-					if (!stamp.ok) {
-						refusedCrew.push({ name: sw.name, asyncRunId: sw.asyncRunId, reason: stamp.reason });
-						continue;
-					}
+						action,
+						sheet: resolved.path,
+						predecessor: {
+							sessionId: sheet.predecessor.sessionId,
+							sessionFile: expect,
+							liveness: verdict.detail,
+						},
+						adopted: [],
+						successorIdentity: me,
+						...(refusedCrew.length ? { unresolved: refusedCrew } : {}),
+						notice: "nothing was adopted; the sheet and its pointer are untouched.",
+					}),
+					{ ok: false, action, adopted: 0, refused: refusedCrew.length },
+				);
+			}
+
+			// The predecessor identities the successor's pi-subagents ownership alias
+			// must cover: the sheet's identity, its session id, and every run record's
+			// recorded parent (a run may still carry an earlier predecessor after an
+			// earlier adoption).
+			const predecessorIds = new Set<string>();
+			for (const id of [expect, sheet.predecessor.sessionId, sheet.predecessor.sessionFile]) {
+				if (typeof id === "string" && id.trim()) predecessorIds.add(id.trim());
+			}
+			for (const entry of planned) {
+				const runSession = entry.rec?.sessionId;
+				if (typeof runSession === "string" && runSession.trim())
+					predecessorIds.add(runSession.trim());
+			}
+			const transferTimeoutMs = 10_000;
+			const transfer = await rpc(
+				pi,
+				"adopt-session",
+				{ from: [...predecessorIds] },
+				transferTimeoutMs,
+			);
+			if (!transfer.ok) {
+				const fault = classify(transfer, transferTimeoutMs);
+				return refuse(
+					action,
+					`refused: pi-subagents session-adoption transfer failed (${fault.kind}: ${fault.detail}). Cannot guarantee adopted workers stay visible and steerable, so nothing was adopted and the sheet and pointer are untouched.`,
+				);
+			}
+
+			// ── materialize carried state (idempotent on a crash retry) ──
+			const carriedReport: Record<string, unknown> = {
+				board:
+					boardPlan === "seed"
+						? "seeded"
+						: boardPlan === "already"
+							? "already-seeded"
+							: boardPlan === "empty"
+								? "empty"
+								: sheet.board
+									? "skipped"
+									: "not-carried (v1 sheet or null)",
+				items:
+					itemsPlan === "copy"
+						? "copied"
+						: itemsPlan === "already"
+							? "already-copied"
+							: itemsPlan === "empty"
+								? "empty"
+								: sheet.items
+									? "skipped"
+									: "not-carried (v1 sheet or null)",
+			};
+			if (boardPlan === "seed" && carriedBoard && successorSession) {
+				const seeded = await board.seedBoard(successorSession, carriedBoard, {
+					predecessorSessionId: sheet.predecessor.sessionId,
+					sheetFile,
+				});
+				if (!seeded.seeded && !seeded.already) {
+					return refuse(
+						action,
+						`refused: could not seed the carried todo board — ${seeded.reason ?? "unknown error"}. Nothing further was adopted.`,
+					);
 				}
+				carriedReport.board = seeded.seeded ? "seeded" : "already-seeded";
+				let refreshed = false;
+				try {
+					(
+						pi as unknown as {
+							events?: { emit?: (channel: string, payload: unknown) => void };
+						}
+					).events?.emit?.(board.REFRESH_CHANNEL, { sid: session });
+					refreshed = true;
+				} catch {
+					/* the durable custom entry is already on the branch */
+				}
+				carriedReport.boardRefreshed = refreshed;
+			}
+			if (itemsPlan === "copy" && carriedItems) {
+				const copied = items.copyLedger(sheet.predecessor.sessionId, session, carriedItems);
+				if (!copied.ok) {
+					return refuse(
+						action,
+						`refused: could not copy the carried item ledger — ${copied.reason}. Nothing further was adopted.`,
+					);
+				}
+				carriedReport.items = copied.written
+					? `copied to ${items.ledgerPath(session)}`
+					: copied.already
+						? "already-copied"
+						: "empty";
+			}
+
+			const taken: Array<Record<string, unknown>> = [];
+			const reuseReport: unknown[] = [];
+			for (const entry of planned) {
+				const sw = entry.sw;
+				if (entry.already && entry.existing) {
+					const w = entry.existing;
+					taken.push({
+						name: w.name,
+						state: w.state,
+						asyncRunId: w.asyncRunId,
+						disposition: "already-adopted",
+						...lastRunField(w),
+					});
+					continue;
+				}
+				const rec = entry.rec as RunRecord;
+				const live = entry.live;
 				const w = roster.newWorker(sw.name, sw.scope);
 				w.owns = [...sw.owns];
 				w.exclusive = [...sw.exclusive];
 				w.exclusiveDeclared = true;
 				w.authored = sw.authored.length ? [...sw.authored] : [...sw.owns];
-				w.asyncRunId = sw.asyncRunId;
-				w.runIds = sw.runIds.length ? [...new Set([...sw.runIds, sw.asyncRunId])] : [sw.asyncRunId];
+				const runId = sw.asyncRunId as string;
+				w.asyncRunId = runId;
+				w.runIds = sw.runIds.length ? [...new Set([...sw.runIds, runId])] : [runId];
 				w.childIndex = sw.childIndex;
 				w.hiredAt = sw.hiredAt ?? Date.now();
 				w.lastActivityAt = sw.lastActivityAt;
@@ -1341,7 +1546,7 @@ export default function (pi: ExtensionAPI): void {
 				}
 				w.adoptedFrom = {
 					sessionId: sheet.predecessor.sessionId,
-					sheet: basename(resolved.path),
+					sheet: sheetFile,
 					at: Date.now(),
 				};
 				r.crew.push(w);
@@ -1402,13 +1607,14 @@ export default function (pi: ExtensionAPI): void {
 				// was handed over. Only a pointer that STILL names this sheet is removed —
 				// the handoff branch is re-runnable, so a pointer the predecessor wrote
 				// after this adoption began names a newer handoff with its own successor.
-				pointer = adopt.clearPointer(basename(resolved.path));
+				pointer = adopt.clearPointer(sheetFile);
 			}
 			return ok(
 				json({
 					ok: true,
 					action,
 					sheet: resolved.path,
+					sheetVersion: sheet.version,
 					...(pointer
 						? { pointer: { path: join(adopt.ADOPT_DIR, adopt.POINTER_NAME), ...pointer } }
 						: {}),
@@ -1419,10 +1625,16 @@ export default function (pi: ExtensionAPI): void {
 					},
 					adopted: taken,
 					successorIdentity: me,
+					adoptionTransfer: {
+						method: "adopt-session",
+						predecessors: [...predecessorIds],
+						reply: transfer.data,
+					},
+					carried: carriedReport,
 					...(reuseReport.length ? { reuse: reuseReport } : {}),
 					...(refusedCrew.length ? { unresolved: refusedCrew } : {}),
 					notice: taken.length
-						? "adopted by pointer: no worker was restarted, duplicated or signalled, and no resume was attempted. A live worker is steered; an idle one is resumed only by assign, inside the fleet's own reuse window. Each adopted worker carries its last run (state, end time, the artifact locations that run's own record holds — not a report the worker authored) and what settled after the sheet was published: the same reads roster reports, so ask it again later rather than trusting this snapshot."
+						? "adopted by pointer: no worker was restarted, duplicated or signalled, and no resume was attempted. pi-subagents now aliases the predecessor's session ownership to this successor, so adopted runs stay visible in FleetView/inspector and steerable/stoppable without rewriting run records. The sheet's carried todo board and item ledger were materialized into this session; predecessor files were left intact."
 						: "nothing was adopted; the sheet and its pointer are untouched.",
 					nextLegalActions: ["roster", "steer", "assign", "retire", "hire"],
 				}),

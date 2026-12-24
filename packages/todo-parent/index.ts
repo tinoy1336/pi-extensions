@@ -166,6 +166,42 @@ function loadRpiv(): Promise<RpivTodo | null> {
 const BRANCH_ONLY_NOTE =
 	"note: recorded on the parent's session branch only — the parent's own todo tool reads a cached view that refreshes at its next session start/compact, and a parent-side todo write before that can drop this entry.";
 
+/** pi-subagents' durable session-adoption alias file (written by its adopt-session
+ *  RPC when a successor foreman adopts a crew). */
+const ADOPTION_ALIAS_FILE = "session-adoption-aliases.json";
+
+function adoptionAliasPaths(): string[] {
+	const paths: string[] = [];
+	const configured = process.env.PI_SUBAGENTS_TEMP_ROOT?.trim();
+	if (configured) paths.push(join(configured, ADOPTION_ALIAS_FILE));
+	const uid = process.getuid?.() ?? 0;
+	paths.push(join(tmpdir(), `pi-subagents-uid-${uid}`, ADOPTION_ALIAS_FILE));
+	return [...new Set(paths)];
+}
+
+/** Predecessor session identities adopted by this session, read from the durable
+ *  alias file pi-subagents owns. Lets live adopted workers' todo_parent requests
+ *  keep applying in the successor instead of being filtered as foreign. */
+function adoptedSessionIds(sessionId: string): string[] {
+	const out = new Set<string>();
+	for (const file of adoptionAliasPaths()) {
+		let raw: unknown;
+		try {
+			raw = JSON.parse(readFileSync(file, "utf-8"));
+		} catch {
+			continue;
+		}
+		const aliases = (raw as { aliases?: Record<string, unknown> })?.aliases;
+		const list = aliases && typeof aliases === "object" ? aliases[sessionId] : undefined;
+		if (Array.isArray(list)) {
+			for (const id of list) {
+				if (typeof id === "string" && id.trim()) out.add(id.trim());
+			}
+		}
+	}
+	return [...out];
+}
+
 /** Same layout pi-subagents uses: <root>/supervisor-channels/<run>/{requests,replies}. */
 function supervisorChannelRoots(): string[] {
 	const roots: string[] = [];
@@ -501,13 +537,16 @@ function startParentWatcher(pi: ExtensionAPI, rpiv: RpivTodo | null): void {
 					if (request?.type !== REQUEST_TYPE) continue;
 					// Ownership match: when THIS watcher knows its own session id, a
 					// request naming a DIFFERENT orchestrator session belongs to another
-					// parent — skip it (another pi process's watcher will apply it).
+					// parent — skip it (another pi process's watcher will apply it). A
+					// session adopted by this successor is matched through pi-subagents'
+					// durable adoption alias, so live workers keep their todo_parent writes.
 					// Requests without orchestrator metadata (legacy) and watchers
 					// without a captured id keep the legacy first-wins behaviour.
 					if (
 						parentSessionId &&
 						request.orchestratorSessionId &&
-						request.orchestratorSessionId !== parentSessionId
+						request.orchestratorSessionId !== parentSessionId &&
+						!adoptedSessionIds(parentSessionId).includes(request.orchestratorSessionId)
 					) {
 						if (!foreignSeen.has(requestFile)) foreignSeen.add(requestFile);
 						continue;
