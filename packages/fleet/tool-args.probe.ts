@@ -38,7 +38,8 @@ try {
 	const tools: any[] = [];
 	const events = {
 		on(event: string, cb: any) {
-			(handlers[event] ??= []).push(cb);
+			if (!handlers[event]) handlers[event] = [];
+			handlers[event].push(cb);
 			return () => {};
 		},
 		emit(event: string, payload: any) {
@@ -57,7 +58,8 @@ try {
 	const pi: any = {
 		events,
 		on(event: string, cb: any) {
-			(handlers[event] ??= []).push(cb);
+			if (!handlers[event]) handlers[event] = [];
+			handlers[event].push(cb);
 			return () => {};
 		},
 		registerTool(tool: any) {
@@ -87,11 +89,11 @@ try {
 		},
 		ui: { notify() {} },
 	};
-	for (const h of handlers["session_start"] ?? []) h({ reason: "startup" }, ctx);
+	for (const h of handlers.session_start ?? []) h({ reason: "startup" }, ctx);
 	const tool = tools.find((t) => t.name === "fleet");
 	async function call(args: Record<string, unknown>) {
 		// Each fleet action is one assistant turn; advance the turn between calls.
-		for (const h of handlers["message_start"] ?? []) h({ message: { role: "assistant" } });
+		for (const h of handlers.message_start ?? []) h({ message: { role: "assistant" } });
 		const result = await tool.execute("probe-call", args, null, null, ctx);
 		return String(result?.content?.[0]?.text ?? "");
 	}
