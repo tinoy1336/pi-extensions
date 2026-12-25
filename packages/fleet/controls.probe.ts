@@ -19,6 +19,7 @@ import {
 	pathWithinClaim,
 	removeClaimPaths,
 } from "./claim-ops.ts";
+import { failureNotice, providerBillingFailure } from "./predicates.ts";
 
 const scratch = mkdtempSync(join(tmpdir(), "pi-fleet-controls-probe-"));
 process.env.HOME = join(scratch, "home");
@@ -63,6 +64,45 @@ try {
 			brief.includes("`systemctl`"),
 	);
 	check("keeps task after the rules", brief.endsWith("\ndo the thing"));
+
+	// ── failure notices ──────────────────────────────────────────────────────
+	console.log("failure notices");
+	const billing = failureNotice({
+		name: "alice",
+		scope: "fleet tooling",
+		outcome: "failed",
+		reason: "HTTP 402: insufficient balance",
+		record: "/tmp/run/status.json",
+	});
+	check(
+		"provider/billing failure names the fault and the warm resume command",
+		billing.includes("provider/billing error") &&
+			billing.includes('fleet assign name:"alice" scope:"fleet tooling"') &&
+			billing.includes("/tmp/run/status.json"),
+		billing,
+	);
+	const worker = failureNotice({
+		name: "alice",
+		scope: "fleet tooling",
+		outcome: "failed",
+		reason: "exit code 1",
+		record: null,
+	});
+	check(
+		"ordinary worker failure keeps the roster hint",
+		worker.includes("fleet roster") &&
+			!worker.includes("provider/billing") &&
+			worker.includes("(not retained)"),
+		worker,
+	);
+	check(
+		"provider detection accepts billing shapes and rejects ordinary output",
+		providerBillingFailure("402 Payment Required") &&
+			providerBillingFailure("insufficient quota") &&
+			providerBillingFailure("credit balance is too low") &&
+			!providerBillingFailure("exit code 1") &&
+			!providerBillingFailure("printed billing table"),
+	);
 
 	// ── claim narrowing and moves ────────────────────────────────────────────
 	console.log("claim operations");

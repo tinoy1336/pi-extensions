@@ -305,3 +305,25 @@ export function targetNamesWorker(name: string, target: string): boolean {
 	if (!name) return false;
 	return new RegExp(`(^|[^a-z0-9-])${escapeRe(name)}([^a-z0-9-]|$)`, "i").test(target);
 }
+
+/** Provider and billing faults are infrastructure failures, not worker failures. */
+export function providerBillingFailure(reason: string): boolean {
+	return /\b(?:402|payment required|insufficient (?:quota|balance|credits?|funds)|credit balance|out of credits|quota exceeded|billing (?:error|failure|limit|hard limit))\b/i.test(
+		reason,
+	);
+}
+
+/** Completion notice text, naming the resume route for a provider/billing fault. */
+export function failureNotice(input: {
+	name: string;
+	scope: string;
+	outcome: "failed" | "stopped";
+	reason: string;
+	record: string | null;
+}): string {
+	const record = input.record ?? "(not retained)";
+	if (providerBillingFailure(input.reason)) {
+		return `Crew worker **${input.name}** ${input.outcome} from a provider/billing error — ${input.reason}. Its name, claim and working tree stay in place; once credits return, warm-resume it with \`fleet assign name:"${input.name}" scope:"${input.scope}"\`. The run's record: ${record}.`;
+	}
+	return `Crew worker **${input.name}** ${input.outcome} — ${input.reason}. Run \`fleet roster\` for the crew view; the run's record: ${record}.`;
+}

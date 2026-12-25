@@ -98,7 +98,9 @@ request by its `requestId`. `retire` also accepts `direct: true`, which uses sto
 of the clock-out steer, and `closeRows: true`, which closes open board rows with an audit
 line instead of refusing. A worker whose run completed successfully auto-closes its stale
 open rows and records the artifact path in the row description; a completion notice warns
-when rows remain open because the board could not be written. `status` returns one compact
+when rows remain open because the board could not be written. A provider/billing failure
+is labelled in the completion notice with the warm `fleet assign` resume command, since
+its name, claim and working tree stay in place. `status` returns one compact
 record per worker (state, current tool, elapsed, claims, leases, open board rows, last
 report path and queued steer count), `rows` returns a one-line board summary, and `roster`
 defaults to a compact summary with full records behind `detail: "full"`.

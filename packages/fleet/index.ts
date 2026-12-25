@@ -38,6 +38,7 @@ import * as mode from "./mode.ts";
 import {
 	claimConflict,
 	clampTimeout,
+	failureNotice,
 	isIdLike,
 	isNameLike,
 	normalizeExclusive,
@@ -3566,7 +3567,13 @@ export default function (pi: ExtensionAPI): void {
 			pi.sendMessage(
 				{
 					customType: "fleet-failure",
-					content: `Crew worker **${w.name}** ${outcome} — ${reason}. Run \`fleet roster\` for the crew view; the run's record: ${record ?? "(not retained)"}.`,
+					content: failureNotice({
+						name: w.name,
+						scope: w.scope,
+						outcome,
+						reason,
+						record,
+					}),
 					display: true,
 				},
 				{ triggerTurn: false },
