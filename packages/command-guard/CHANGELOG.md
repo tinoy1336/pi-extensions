@@ -1,3 +1,9 @@
+## [0.3.1](https://github.com/tinoy1336/pi-extensions/compare/command-guard-v0.3.0...command-guard-v0.3.1) (2026-12-26)
+
+### Bug Fixes
+
+* **command-guard:** block v2 build-all script and test route commands ([af1e0ab](https://github.com/tinoy1336/pi-extensions/commit/af1e0abb28f10ea5ad7a1ffdee55a5667943a07a))
+
 ## [0.3.0](https://github.com/tinoy1336/pi-extensions/compare/command-guard-v0.2.0...command-guard-v0.3.0) (2026-09-26)
 
 ### Features
