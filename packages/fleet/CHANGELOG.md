@@ -1,3 +1,18 @@
+## [0.6.0](https://github.com/tinoy1336/pi-extensions/compare/fleet-v0.5.1...fleet-v0.6.0) (2026-12-26)
+
+### Features
+
+* **fleet:** add claim lifecycle, leases, direct control and board settlement ([834f83b](https://github.com/tinoy1336/pi-extensions/commit/834f83b7672338ec49e1be6d0e210a28420e4d53))
+* **fleet:** carry board and ledger state across adoption ([ea87fc5](https://github.com/tinoy1336/pi-extensions/commit/ea87fc5ef8eff6123a2e5ceb2358707b414c5409))
+* **fleet:** compact the default adopt response ([288ae63](https://github.com/tinoy1336/pi-extensions/commit/288ae6383e476d3a10be286dc02af553270e54d7))
+
+### Bug Fixes
+
+* **fleet:** accept directory artifacts on hire and assign ([42247ef](https://github.com/tinoy1336/pi-extensions/commit/42247ef7e940e89a71daf45bd4b6184b6a6e6af3))
+* **fleet:** label provider billing failures in completion notices ([187490e](https://github.com/tinoy1336/pi-extensions/commit/187490ed52530645d482fc71a64ad52e67614e30))
+* **fleet:** name the scope field in items add refusal ([455178f](https://github.com/tinoy1336/pi-extensions/commit/455178fe403a65d65a3762e4280ed067b2e0c93b))
+* **fleet:** surface adopted workers' supervisor requests ([5a9c7af](https://github.com/tinoy1336/pi-extensions/commit/5a9c7af088f7f3dec945d3fdbea0d4f75dd41811))
+
 ## [0.5.1](https://github.com/tinoy1336/pi-extensions/compare/fleet-v0.5.0...fleet-v0.5.1) (2026-12-11)
 
 ### Bug Fixes
