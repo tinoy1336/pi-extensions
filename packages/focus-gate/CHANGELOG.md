@@ -1,3 +1,9 @@
+## [0.5.5](https://github.com/tinoy1336/pi-extensions/compare/focus-gate-v0.5.4...focus-gate-v0.5.5) (2026-12-26)
+
+### Bug Fixes
+
+* **focus-gate:** gate v2 tinshell launcher and screengrab actions ([031c88c](https://github.com/tinoy1336/pi-extensions/commit/031c88ca046b4e666e887c3305f50e60a8130b2d))
+
 ## [0.5.4](https://github.com/tinoy1336/pi-extensions/compare/focus-gate-v0.5.3...focus-gate-v0.5.4) (2026-10-18)
 
 ### Bug Fixes
