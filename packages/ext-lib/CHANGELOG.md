@@ -1,3 +1,9 @@
+## [0.5.1](https://github.com/tinoy1336/pi-extensions/compare/ext-lib-v0.5.0...ext-lib-v0.5.1) (2026-12-26)
+
+### Bug Fixes
+
+* **ext-lib:** overlap wildcard claims with shared prefixes ([2995c65](https://github.com/tinoy1336/pi-extensions/commit/2995c65f7ee5a6e8d5b75314612676ceb7305b43))
+
 ## [0.5.0](https://github.com/tinoy1336/pi-extensions/compare/ext-lib-v0.4.0...ext-lib-v0.5.0) (2026-10-03)
 
 ### Features
