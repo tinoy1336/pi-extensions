@@ -9,12 +9,20 @@
  *   - the path is inside the worker's CURRENT claim (read from the claim record,
  *     not from the hire-time binding, which a resume leaves stale);
  *   - the claim has not been reclaimed underneath it (generation check);
- *   - a TRUSTED version of the path was recorded, and the file still hashes to it,
- *     so the worker is not overwriting changes it never saw;
+ *   - for a whole-file `write`, a TRUSTED version of the path was recorded and the
+ *     file still hashes to it, so the worker is not overwriting changes it never
+ *     saw. An anchored `edit` needs no trusted record: its anchors are checked
+ *     against the current content, so a stale anchor refuses and disjoint edits
+ *     stay safe;
  *   - the per-write lock is free, giving this processor exclusive access for the
- *     duration of the write.
- * A write refused because the lock is held is PARKED, not dropped: the proposal
- * and the version it was based on are stored, and the holder's release merges it.
+ *     duration of the write. A lock held by this same worker's own in-flight call
+ *     is refused without parking; a lock held by another worker is PARKED, not
+ *     dropped: the proposal and the version it was based on are stored, and the
+ *     holder's release merges it.
+ * Locks release when the tool settles (`tool_result`) or ends without one
+ * (`tool_execution_end`, for a blocked or aborted call), with the helper TTL and
+ * shutdown as backstops. Parked proposals record durable outcomes (merged,
+ * conflicted, escalated, expired) that io_status and the worker's next write see.
  *
  * The index gets the same treatment, because a staged path is a write the write hook
  * never sees: `git add`, `git stage`, `git commit <paths>` and `git rm --cached` are
@@ -50,13 +58,18 @@ import {
 	tryAcquire,
 	tryAcquireWithGrace,
 } from "./locks.ts";
+import type { ParkOutcome } from "./pend.ts";
 import {
 	bumpAttempts,
 	dropPending,
+	listAllOutcomes,
 	listAllPending,
 	listPending,
+	listUnnotifiedOutcomes,
+	markOutcomeNotified,
 	park,
 	readPendingContent,
+	recordOutcome,
 } from "./pend.ts";
 import {
 	absoluteGlobs,
@@ -70,6 +83,7 @@ import { reap } from "./reap.ts";
 import { type StageRequest, stagedPaths } from "./staging.ts";
 import {
 	captureForVersion,
+	hashOf,
 	readBody,
 	SIZE_CAP,
 	sameStamp,
@@ -80,6 +94,25 @@ import {
 
 const IO_ROOT = ioRoot();
 const MAX_MERGE_ATTEMPTS = 3;
+
+type HeldWrite = { toolCallId: string; path: string; lock: HeldLock };
+
+/** One actionable line for a parked proposal's outcome, shared by tool-result
+ *  guidance and write refusals. */
+function describeOutcome(outcome: ParkOutcome): string {
+	switch (outcome.status) {
+		case "merged":
+			return `io-guard: your parked change ${outcome.id} for ${outcome.path} was MERGED into the file. Re-read ${outcome.path} in full before your next whole-file write; anchored edits apply to the merged content.`;
+		case "conflict":
+			return `io-guard: your parked change ${outcome.id} for ${outcome.path} CONFLICTED with the current file and remains PARKED (attempts=${outcome.attempts}/${MAX_MERGE_ATTEMPTS}). Re-read ${outcome.path} and re-apply it yourself if still needed.`;
+		case "expired":
+			return `io-guard: your parked change ${outcome.id} for ${outcome.path} EXPIRED before it could be merged. Re-apply it yourself if still needed.`;
+		case "escalated":
+			return `io-guard: your parked change ${outcome.id} for ${outcome.path} could not be merged after ${outcome.attempts} attempts and remains PARKED. Re-read ${outcome.path} and re-apply it yourself, or report the block to the foreman.`;
+		default:
+			return `io-guard: your parked change ${outcome.id} for ${outcome.path} could not be merged (${outcome.status}${outcome.detail ? `: ${outcome.detail}` : ""}) and remains PARKED. Re-read ${outcome.path} and re-apply it yourself if still needed.`;
+	}
+}
 
 type ToolResult = { block?: boolean; reason?: string };
 
@@ -155,8 +188,22 @@ export default function (pi: ExtensionAPI): void {
 	const identity = identityHolder(IO_ROOT);
 	const registry = new VersionRegistry();
 	const preRead = new Map<string, { size: number; mtimeMs: number } | null>();
-	const heldLocks = new Map<string, HeldLock>();
+	const heldLocks = new Map<string, HeldWrite>();
 	let pinnedGeneration: number | null = null;
+
+	function ownLockFor(path: string): HeldWrite | undefined {
+		for (const held of heldLocks.values()) {
+			if (held.path === path && !held.lock.released) return held;
+		}
+		return undefined;
+	}
+
+	/** Surface unseen parked outcomes for this worker/path, marking them delivered. */
+	function takeOutcomeNotices(worker: string, path: string): string[] {
+		const unseen = listUnnotifiedOutcomes(IO_ROOT, worker, path);
+		for (const outcome of unseen) markOutcomeNotified(IO_ROOT, outcome.id);
+		return unseen.map(describeOutcome);
+	}
 
 	// Identity is resolved EAGERLY, and a process that carries a crew worker's
 	// binding without owning that identity is recorded here. An inert guard on a real
@@ -252,7 +299,11 @@ export default function (pi: ExtensionAPI): void {
 	// ── write side ───────────────────────────────────────────────────────────
 	pi.on("tool_call", async (event: unknown) => {
 		try {
-			const ev = event as { toolName?: string; input?: Record<string, unknown> };
+			const ev = event as {
+				toolName?: string;
+				toolCallId?: string;
+				input?: Record<string, unknown>;
+			};
 			if (ev.toolName !== "write" && ev.toolName !== "edit") return;
 			const me = identity.get();
 			if (!me) {
@@ -266,6 +317,8 @@ export default function (pi: ExtensionAPI): void {
 			const rawPath = typeof ev.input?.path === "string" ? (ev.input.path as string) : "";
 			if (!rawPath) return refuse("refused: the call carries no path to write.");
 			const path = canonicalPath(rawPath, process.cwd());
+			const toolCallId =
+				typeof ev.toolCallId === "string" && ev.toolCallId ? ev.toolCallId : `path:${path}`;
 
 			const claim = readClaim(IO_ROOT, me.worker);
 			if (!claim) {
@@ -293,7 +346,8 @@ export default function (pi: ExtensionAPI): void {
 			}
 
 			// Work out the content this call would write, before judging versions.
-			const current = existsSync(path) ? readFileSync(path).toString("utf8") : null;
+			const currentBytes = existsSync(path) ? readFileSync(path) : null;
+			const current = currentBytes ? currentBytes.toString("utf8") : null;
 			let proposed: string;
 			if (ev.toolName === "write") {
 				if (typeof ev.input?.content !== "string")
@@ -308,24 +362,26 @@ export default function (pi: ExtensionAPI): void {
 			}
 
 			// Version check. A whole-file write must be based on the exact version the
-			// worker read. An ANCHORED edit needs no such thing: its anchors were just
+			// worker read. An ANCHORED edit needs no such record: its anchors were just
 			// checked against the CURRENT content, so two workers editing disjoint regions
 			// of one file both succeed — which is the common case, and the reason anchors
 			// exist rather than a plain overwrite.
-			if (current !== null) {
+			if (current !== null && ev.toolName === "write") {
 				const rec = registry.get(path);
-				if (!rec || !rec.trusted) {
+				if (!rec?.trusted) {
+					const notices = takeOutcomeNotices(me.worker, path);
+					const suffix = notices.length > 0 ? ` ${notices.join(" ")}` : "";
 					return refuse(
-						`refused: no trusted version of ${path} recorded in this session — read it before writing so the guard can tell whether it moved.`,
+						`refused: no trusted version of ${path} recorded in this session — read ${path} in full before writing so the guard can tell whether it moved.${suffix}`,
 					);
 				}
-				if (ev.toolName === "write") {
-					const now = captureForVersion(path, SIZE_CAP);
-					if (!now || now.facts.hash !== rec.hash) {
-						return refuse(
-							`refused: ${path} changed since you read it (version ${rec.hash.slice(0, 8)} → ${now ? now.facts.hash.slice(0, 8) : "unreadable"}). Re-read it and re-apply.`,
-						);
-					}
+				const now = captureForVersion(path, SIZE_CAP);
+				if (!now || now.facts.hash !== rec.hash) {
+					const notices = takeOutcomeNotices(me.worker, path);
+					const suffix = notices.length > 0 ? ` ${notices.join(" ")}` : "";
+					return refuse(
+						`refused: ${path} changed since you read it (version ${rec.hash.slice(0, 8)} → ${now ? now.facts.hash.slice(0, 8) : "unreadable"}). Re-read it in full and re-apply.${suffix}`,
+					);
 				}
 			}
 
@@ -333,14 +389,26 @@ export default function (pi: ExtensionAPI): void {
 			const got = await tryAcquire(IO_ROOT, path, { worker: me.worker, pid: process.pid });
 			if (!got.ok) {
 				const holder = got.holder ?? readHolder(IO_ROOT, path);
+				const own = ownLockFor(path);
+				if (own || holder?.worker === me.worker) {
+					const inCall = own ? ` (tool call ${own.toolCallId})` : "";
+					hookLog("io-guard", "own-lock", {
+						worker: me.worker,
+						path,
+						toolCallId,
+						inFlight: own?.toolCallId,
+					});
+					return refuse(
+						`refused: ${path} already has your own write in flight${inCall}; this call was NOT run and NOT parked. Wait for that write to finish, then re-read ${path} and apply this change in a new call.`,
+					);
+				}
 				const age = holder?.since
 					? `${Math.round((Date.now() - holder.since) / 1000)}s`
 					: "unknown";
-				const rec = registry.get(path);
 				const parked = park(IO_ROOT, {
 					path,
 					worker: me.worker,
-					baseHash: rec?.trusted ? rec.hash : "",
+					baseHash: currentBytes ? hashOf(currentBytes) : "",
 					content: proposed,
 				});
 				hookLog("io-guard", "park", {
@@ -350,11 +418,13 @@ export default function (pi: ExtensionAPI): void {
 					age,
 					id: parked.id,
 				});
+				const notices = takeOutcomeNotices(me.worker, path);
+				const suffix = notices.length > 0 ? ` ${notices.join(" ")}` : "";
 				return refuse(
-					`refused: ${path} is held by ${holder?.worker ?? "another worker"} for ${age}. Your change is PARKED (${parked.id}) and will be merged when the holder releases. Continue with other work, or report the block to the foreman — do not retry in a loop.`,
+					`refused: ${path} is held by ${holder?.worker ?? "another worker"} for ${age}. Your change is PARKED (${parked.id}) and will be merged when the holder releases. Continue with other work, or report the block to the foreman — do not retry in a loop.${suffix}`,
 				);
 			}
-			heldLocks.set(path, got.lock);
+			heldLocks.set(toolCallId, { toolCallId, path, lock: got.lock });
 			return;
 		} catch (e) {
 			// Fail closed: an error in the guard must never authorise a write.
@@ -364,33 +434,42 @@ export default function (pi: ExtensionAPI): void {
 		}
 	});
 
-	pi.on("tool_result", (event: unknown) => {
+	pi.on("tool_result", async (event: unknown) => {
 		try {
-			const ev = event as { toolName?: string; input?: { path?: string } };
+			const ev = event as {
+				toolName?: string;
+				toolCallId?: string;
+				isError?: boolean;
+				input?: { path?: string };
+				content?: Array<
+					{ type: "text"; text: string } | { type: "image"; data: string; mimeType: string }
+				>;
+			};
 			if (ev.toolName !== "write" && ev.toolName !== "edit") return;
 			const me = identity.get();
 			if (!me) return;
 			const rawPath = typeof ev.input?.path === "string" ? (ev.input.path as string) : "";
 			if (!rawPath) return;
 			const path = canonicalPath(rawPath, process.cwd());
+			const toolCallId =
+				typeof ev.toolCallId === "string" && ev.toolCallId ? ev.toolCallId : `path:${path}`;
 
-			const ev2 = ev as { isError?: boolean };
-			const lock = heldLocks.get(path);
+			const held = heldLocks.get(toolCallId);
 			hookLog("io-guard", "write-done", {
 				worker: me.worker,
 				path,
-				hadLock: !!lock,
+				hadLock: !!held,
 				held: heldLocks.size,
 			});
-			if (lock) {
-				release(lock);
-				heldLocks.delete(path);
+			if (held) {
+				heldLocks.delete(toolCallId);
+				release(held.lock);
 			}
 			// Adopt the new content as this worker's baseline ONLY when the guard itself
 			// allowed this write and the tool reported success. Recording after a failed or
 			// aborted call would re-base the worker on content it never wrote, and its next
 			// whole-file write would then silently clobber whatever landed in between.
-			if (lock && ev2.isError !== true) {
+			if (held && ev.isError !== true) {
 				const got = captureForVersion(path, SIZE_CAP);
 				if (got) {
 					registry.record(
@@ -401,10 +480,45 @@ export default function (pi: ExtensionAPI): void {
 					);
 				}
 			}
-			drainPending(me.worker, path).catch(() => {
-				/* the drain is background work; a failure must not break the write */
-			});
+			const messages: string[] = [];
+			try {
+				messages.push(...(await drainPending(me.worker, path)));
+			} catch {
+				/* drain failures must not break the write */
+			}
+			messages.push(...takeOutcomeNotices(me.worker, path));
+			if (messages.length > 0) {
+				const existing = Array.isArray(ev.content) ? ev.content : [];
+				return {
+					content: [...existing, ...messages.map((text) => ({ type: "text" as const, text }))],
+				};
+			}
 			return;
+		} catch {
+			return;
+		}
+	});
+
+	// A tool call that was allowed here and then blocked by a later extension, or
+	// aborted before execution, never reaches `tool_result`; pi always ends it with
+	// `tool_execution_end`. Releasing here keeps an abandoned call from stranding its
+	// lock until the helper TTL, without touching a call whose `tool_result` already
+	// released it.
+	pi.on("tool_execution_end", (event: unknown) => {
+		try {
+			const ev = event as { toolCallId?: string };
+			if (typeof ev.toolCallId !== "string") return;
+			const held = heldLocks.get(ev.toolCallId);
+			if (!held) return;
+			heldLocks.delete(ev.toolCallId);
+			release(held.lock);
+			hookLog("io-guard", "lock-released", {
+				worker: identity.get()?.worker,
+				path: held.path,
+				toolCallId: ev.toolCallId,
+				reason: "execution-end",
+				held: heldLocks.size,
+			});
 		} catch {
 			return;
 		}
@@ -473,21 +587,24 @@ export default function (pi: ExtensionAPI): void {
 	// The drain is itself a WRITER, so it takes the same lock as any other write:
 	// applying a merge under someone else's lock is exactly the interleaving the
 	// lock exists to prevent. If the lock cannot be taken, the proposals stay parked.
-	async function drainPending(worker: string, path: string): Promise<void> {
+	async function drainPending(worker: string, path: string): Promise<string[]> {
+		const messages: string[] = [];
 		const entries = listPending(IO_ROOT, path);
-		if (entries.length === 0) return;
+		if (entries.length === 0) return messages;
 		const scratch = join(IO_ROOT, "scratch", worker, "merge");
 		try {
 			mkdirSync(scratch, { recursive: true });
 		} catch {
-			return;
+			return messages;
 		}
 		for (const entry of entries) {
 			if (entry.attempts >= MAX_MERGE_ATTEMPTS) {
+				recordOutcome(IO_ROOT, entry, "escalated", `after ${entry.attempts} attempts`);
 				hookLog("io-guard", "park-escalated", {
 					worker,
 					path,
 					id: entry.id,
+					writer: entry.worker,
 					attempts: entry.attempts,
 				});
 				continue;
@@ -501,7 +618,8 @@ export default function (pi: ExtensionAPI): void {
 				const base = entry.baseHash ? readBody(IO_ROOT, entry.baseHash) : null;
 				if (!base) {
 					// Never merge against a base nobody read.
-					bumpAttempts(IO_ROOT, entry);
+					const next = bumpAttempts(IO_ROOT, entry);
+					recordOutcome(IO_ROOT, next, "no-base", "the base version was not spooled");
 					hookLog("io-guard", "park-no-base", { worker, path, id: entry.id, writer: entry.worker });
 					continue;
 				}
@@ -510,7 +628,8 @@ export default function (pi: ExtensionAPI): void {
 				// reads as "we deleted everything", and a clean merge would then resurrect a
 				// file that was deliberately removed.
 				if (!existsSync(path)) {
-					bumpAttempts(IO_ROOT, entry);
+					const next = bumpAttempts(IO_ROOT, entry);
+					recordOutcome(IO_ROOT, next, "no-target", "the target file no longer exists");
 					hookLog("io-guard", "park-no-target", {
 						worker,
 						path,
@@ -527,7 +646,8 @@ export default function (pi: ExtensionAPI): void {
 					writeFileSync(baseFile, base);
 					writeFileSync(theirs, readPendingContent(entry));
 				} catch {
-					bumpAttempts(IO_ROOT, entry);
+					const next = bumpAttempts(IO_ROOT, entry);
+					recordOutcome(IO_ROOT, next, "merge-error", "merge scratch files could not be written");
 					continue;
 				}
 				const r = spawnSync("git", ["merge-file", "-p", ours, baseFile, theirs], {
@@ -538,6 +658,7 @@ export default function (pi: ExtensionAPI): void {
 				if (r.status === 0 && typeof r.stdout === "string") {
 					if (atomicReplace(path, r.stdout)) {
 						dropPending(IO_ROOT, entry);
+						recordOutcome(IO_ROOT, entry, "merged", "merged into the current file");
 						const after = captureForVersion(path, SIZE_CAP);
 						// Recorded as UNTRUSTED: this worker did not write the merged content and has
 						// not seen it, so its next write to this path must re-read first rather than
@@ -549,12 +670,25 @@ export default function (pi: ExtensionAPI): void {
 							id: entry.id,
 							writer: entry.worker,
 						});
+						if (entry.worker !== worker)
+							messages.push(
+								`io-guard: parked change ${entry.id} by ${entry.worker} was MERGED into ${path}; re-read ${path} in full before any whole-file write, because the merged content is not trusted in this session yet.`,
+							);
 					} else {
-						bumpAttempts(IO_ROOT, entry);
+						const next = bumpAttempts(IO_ROOT, entry);
+						recordOutcome(IO_ROOT, next, "merge-error", "atomic replace failed");
+						hookLog("io-guard", "park-merge-error", {
+							worker,
+							path,
+							id: entry.id,
+							writer: entry.worker,
+							status: "replace-failed",
+						});
 					}
 				} else if (r.status !== null && r.status > 0) {
 					// A real conflict: keep the proposal and report it.
-					bumpAttempts(IO_ROOT, entry);
+					const next = bumpAttempts(IO_ROOT, entry);
+					recordOutcome(IO_ROOT, next, "conflict", `${r.status} conflict(s)`);
 					hookLog("io-guard", "park-conflict", {
 						worker,
 						path,
@@ -562,8 +696,13 @@ export default function (pi: ExtensionAPI): void {
 						writer: entry.worker,
 						conflicts: r.status,
 					});
+					if (entry.worker !== worker)
+						messages.push(
+							`io-guard: parked change ${entry.id} by ${entry.worker} CONFLICTED with ${path} and remains PARKED (attempts=${next.attempts}/${MAX_MERGE_ATTEMPTS}); re-read and re-apply it if still needed.`,
+						);
 				} else {
-					bumpAttempts(IO_ROOT, entry);
+					const next = bumpAttempts(IO_ROOT, entry);
+					recordOutcome(IO_ROOT, next, "merge-error", `git merge-file status ${r.status}`);
 					hookLog("io-guard", "park-merge-error", {
 						worker,
 						path,
@@ -583,6 +722,7 @@ export default function (pi: ExtensionAPI): void {
 				release(acquired.lock);
 			}
 		}
+		return messages;
 	}
 
 	// ── residue: what changed without this worker seeing it ──────────────────
@@ -630,7 +770,7 @@ export default function (pi: ExtensionAPI): void {
 			name: "io_status",
 			label: "IO status",
 			description:
-				"Inspect the crew's IO state: claims with their generations, current lock holders, and parked writes. Also performs the atomic reclaim of a claim, which withdraws the GUARD's side of it: the generation moves, so a process still running under that name has its next write refused. Reclaim is NOT an ownership release — the hire-time overlap check reads the roster, so paths owned by a worker whose run is gone become writable again through fleet (retire, or the pass that clears a run the reboot destroyed), not from here.",
+				"Inspect the crew's IO state: claims with their generations, current lock holders, parked writes and their recorded outcomes (merged, conflicted, escalated, expired). Also performs the atomic reclaim of a claim, which withdraws the GUARD's side of it: the generation moves, so a process still running under that name has its next write refused. Reclaim is NOT an ownership release — the hire-time overlap check reads the roster, so paths owned by a worker whose run is gone become writable again through fleet (retire, or the pass that clears a run the reboot destroyed), not from here.",
 			parameters: Type.Object({
 				action: Type.Union([
 					Type.Literal("inspect"),
@@ -698,7 +838,7 @@ export default function (pi: ExtensionAPI): void {
 						content: [
 							{
 								type: "text" as const,
-								text: `reaped state untouched for ${hours}h: ${r.spoolBodies} spool bodies, ${r.buildRoots} build roots, ${r.pendingEntries} parked proposals, ${r.scratchDirs} scratch dirs, ${(r.bytesFreed / 1048576).toFixed(1)} MB.`,
+								text: `reaped state untouched for ${hours}h: ${r.spoolBodies} spool bodies, ${r.buildRoots} build roots, ${r.pendingEntries} parked proposals, ${r.scratchDirs} scratch dirs, ${r.outcomes} park outcomes, ${(r.bytesFreed / 1048576).toFixed(1)} MB.`,
 							},
 						],
 						details: {},
@@ -722,6 +862,13 @@ export default function (pi: ExtensionAPI): void {
 				const pending = listAllPending(IO_ROOT).map(
 					(e) => `${e.id} ${e.path} by ${e.worker} attempts=${e.attempts}`,
 				);
+				const outcomes = listAllOutcomes(IO_ROOT);
+				const outcomeLines = outcomes
+					.slice(-50)
+					.map(
+						(o) =>
+							`${o.id} ${o.status.toUpperCase()} ${o.path} by ${o.worker} attempts=${o.attempts}${o.notifiedAt ? " seen" : " unseen"}${o.detail ? ` (${o.detail})` : ""}`,
+					);
 				// Holders are read from their sidecars and judged alive or dead, because the
 				// kernel lock is released by the holder's death while the sidecar lingers.
 				const holders: string[] = [];
@@ -758,6 +905,8 @@ export default function (pi: ExtensionAPI): void {
 					...holders.map((h) => `  ${h}`),
 					`parked writes (${pending.length || "none"}):`,
 					...pending.map((p) => `  ${p}`),
+					`parked write outcomes (${outcomes.length || "none"}):`,
+					...outcomeLines.map((o) => `  ${o}`),
 				].join("\n");
 				return { content: [{ type: "text" as const, text }], details: {} };
 			},

@@ -1,7 +1,7 @@
 /**
  * io-guard/reap — reclaiming the disk this system accumulates.
  *
- * Three kinds of leftover, each aged by LAST USE rather than by age of content:
+ * Leftovers, each aged by LAST USE rather than by age of content:
  *
  *   - spooled read bodies under `base/`, whose timestamps are refreshed whenever
  *     the same content is read again, so a body still in play survives;
@@ -9,20 +9,25 @@
  *     worker's builds warm across resumes and are therefore only reclaimed when
  *     the worker has not used them for a long time;
  *   - parked proposals under `pending/`, which are proposals rather than data and
- *     are useless once their context is gone.
+ *     are useless once their context is gone; each records an `expired` outcome
+ *     before it is removed, so the worker and io_status can still see it;
+ *   - parked outcomes under `outcomes/`, which keep the same age policy.
  *
  * A root or body is NEVER reclaimed because a worker is merely idle: warm reuse is
  * the reason per-worker roots exist. Only age decides, and the caller chooses how
  * old is old.
  */
-import { readdirSync, rmSync, statSync } from "node:fs";
+import { readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
+import { hookLog } from "@tinoy/pi-ext-lib";
+import { recordOutcome } from "./pend.ts";
 
 export interface ReapReport {
 	spoolBodies: number;
 	buildRoots: number;
 	pendingEntries: number;
 	scratchDirs: number;
+	outcomes: number;
 	bytesFreed: number;
 }
 
@@ -85,6 +90,7 @@ export function reap(root: string, maxAgeMs = DEFAULT_MAX_AGE_MS): ReapReport {
 		buildRoots: 0,
 		pendingEntries: 0,
 		scratchDirs: 0,
+		outcomes: 0,
 		bytesFreed: 0,
 	};
 
@@ -113,6 +119,7 @@ export function reap(root: string, maxAgeMs = DEFAULT_MAX_AGE_MS): ReapReport {
 	sweep(join(root, "base"), "spoolBodies", maxAgeMs);
 	sweep(join(root, "build"), "buildRoots", maxAgeMs, true);
 	sweep(join(root, "scratch"), "scratchDirs", SCRATCH_MAX_AGE_MS);
+	sweep(join(root, "outcomes"), "outcomes", maxAgeMs);
 
 	// Pending entries live one level deeper, under a per-path directory.
 	try {
@@ -128,6 +135,40 @@ export function reap(root: string, maxAgeMs = DEFAULT_MAX_AGE_MS): ReapReport {
 				const p = join(dir, name);
 				const age = ageMs(p);
 				if (age === null || age < maxAgeMs) continue;
+				try {
+					const entry = JSON.parse(readFileSync(p, "utf8")) as {
+						id?: unknown;
+						path?: unknown;
+						worker?: unknown;
+						attempts?: unknown;
+					};
+					if (
+						typeof entry.id === "string" &&
+						typeof entry.path === "string" &&
+						typeof entry.worker === "string"
+					) {
+						const attempts = typeof entry.attempts === "number" ? entry.attempts : 0;
+						recordOutcome(
+							root,
+							{
+								id: entry.id,
+								path: entry.path,
+								worker: entry.worker,
+								attempts,
+							},
+							"expired",
+							"untouched past the reap threshold",
+						);
+						hookLog("io-guard", "park-expired", {
+							id: entry.id,
+							path: entry.path,
+							writer: entry.worker,
+							attempts,
+						});
+					}
+				} catch {
+					/* unreadable debris still gets reaped */
+				}
 				try {
 					rmSync(p, { force: true });
 					report.pendingEntries += 1;

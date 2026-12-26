@@ -43,6 +43,41 @@ variable, a command substitution, or a pathspec magic form such as `:!*.log` —
 rather than passed: the guard fails closed everywhere else, and a guess here would be the
 one place a path is checked by nobody.
 
+## Writing and versions
+
+A whole-file `write` must be based on a trusted version of the path recorded in this
+session: the read was taken without a window and was not truncated, and the file's size
+and mtime did not move across it. A write against a missing or untrusted record is
+refused, and a file that changed since the read is refused with the old and new hash
+prefix. If the session has read the file after the last external change, the hashes
+match and the write is allowed.
+
+An anchored `edit` needs no prior trusted record: its anchors are checked against the
+file's current content, so a missing or ambiguous anchor is refused, while a disjoint
+edit still applies after another writer changed a different region.
+
+## Locks and parked edits
+
+Each write takes a per-path lock, held only for the duration of the tool call and
+released on `tool_result` or, for a call that is blocked by another extension or aborted
+before execution, on `tool_execution_end`; `session_shutdown` and the helper's 120
+second TTL are the final backstops.
+
+A lock held by this same worker's own in-flight call (for example two writes to one path
+in the same assistant batch) is refused as an own-write collision without parking; the
+worker waits for the in-flight write and then re-reads and re-applies. A lock held by
+another worker parks the proposal: its proposed content and the hash of the content it
+was based on are stored under the store's `pending/` tree, and the holder's release
+merges it.
+
+Every parked proposal has a recorded outcome: `merged`, `conflict` (with the attempt
+count, kept parked), `escalated` after three failed attempts, `expired` when the reaper
+removes an untouched proposal, or a merge failure (`no-base`, `no-target`,
+`merge-error`). `io_status inspect` lists pending proposals and their outcomes. A
+worker's next write to that path receives the outcome in its tool result or refusal:
+after a merge it must re-read the file before a whole-file write because the merged
+content is not trusted in its session yet.
+
 ## Registers
 
 `io_status`.

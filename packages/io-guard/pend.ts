@@ -35,6 +35,29 @@ export interface PendingEntry {
 	attempts: number;
 }
 
+export type ParkOutcomeStatus =
+	| "merged"
+	| "conflict"
+	| "merge-error"
+	| "no-base"
+	| "no-target"
+	| "escalated"
+	| "expired";
+
+/** What happened to a parked proposal after it left the pending queue or failed a
+ *  merge attempt. Kept durably so a worker that parked an edit can learn of the
+ *  outcome and the foreman's io_status can show it after the pending file is gone. */
+export interface ParkOutcome {
+	id: string;
+	path: string;
+	worker: string;
+	at: number;
+	status: ParkOutcomeStatus;
+	attempts: number;
+	detail?: string;
+	notifiedAt?: number;
+}
+
 export function pendingDir(root: string, path: string): string {
 	return join(root, "pending", lockKey(path));
 }
@@ -112,6 +135,90 @@ export function bumpAttempts(root: string, entry: PendingEntry): PendingEntry {
 		/* best effort */
 	}
 	return next;
+}
+
+export function outcomesDir(root: string): string {
+	return join(root, "outcomes");
+}
+
+function outcomePath(root: string, id: string): string {
+	return join(outcomesDir(root), `${id}.json`);
+}
+
+function writeOutcome(root: string, rec: ParkOutcome): void {
+	try {
+		mkdirSync(outcomesDir(root), { recursive: true });
+		const dest = outcomePath(root, rec.id);
+		const tmp = `${dest}.tmp-${process.pid}`;
+		writeFileSync(tmp, `${JSON.stringify(rec)}\n`);
+		renameSync(tmp, dest);
+	} catch {
+		/* outcome history is diagnostics-adjacent; a write failure must not break a write */
+	}
+}
+
+/** Record the latest outcome for one parked proposal, replacing an earlier status
+ *  for the same proposal id. */
+export function recordOutcome(
+	root: string,
+	entry: { id: string; path: string; worker: string; attempts: number },
+	status: ParkOutcomeStatus,
+	detail?: string,
+): ParkOutcome {
+	// Same status at the same attempt count is the same event; keep its notification
+	// stamp so a repeated drain does not re-notify the worker.
+	try {
+		const prev = JSON.parse(readFileSync(outcomePath(root, entry.id), "utf8")) as ParkOutcome;
+		if (prev.status === status && prev.attempts === entry.attempts) return prev;
+	} catch {
+		/* no previous outcome */
+	}
+	const rec: ParkOutcome = {
+		id: entry.id,
+		path: entry.path,
+		worker: entry.worker,
+		at: Date.now(),
+		status,
+		attempts: entry.attempts,
+		...(detail ? { detail } : {}),
+	};
+	writeOutcome(root, rec);
+	return rec;
+}
+
+/** Every recorded parked-proposal outcome, oldest first. */
+export function listAllOutcomes(root: string): ParkOutcome[] {
+	const out: ParkOutcome[] = [];
+	try {
+		for (const f of readdirSync(outcomesDir(root))) {
+			if (!f.endsWith(".json")) continue;
+			try {
+				const rec = JSON.parse(readFileSync(join(outcomesDir(root), f), "utf8")) as ParkOutcome;
+				if (rec && typeof rec.id === "string" && typeof rec.status === "string") out.push(rec);
+			} catch {
+				/* skip debris */
+			}
+		}
+	} catch {
+		/* no outcomes yet */
+	}
+	return out.sort((a, b) => a.at - b.at);
+}
+
+/** Outcomes a worker has not yet been told about for one path, oldest first. */
+export function listUnnotifiedOutcomes(root: string, worker: string, path: string): ParkOutcome[] {
+	return listAllOutcomes(root).filter(
+		(o) => o.worker === worker && o.path === path && o.notifiedAt === undefined,
+	);
+}
+
+export function markOutcomeNotified(root: string, id: string): void {
+	try {
+		const parsed = JSON.parse(readFileSync(outcomePath(root, id), "utf8")) as ParkOutcome;
+		writeOutcome(root, { ...parsed, notifiedAt: Date.now() });
+	} catch {
+		/* already gone or unreadable */
+	}
 }
 
 /** Every pending entry under the root, for inspection. */
