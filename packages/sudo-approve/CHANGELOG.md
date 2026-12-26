@@ -1,3 +1,9 @@
+## [0.2.1](https://github.com/tinoy1336/pi-extensions/compare/sudo-approve-v0.2.0...sudo-approve-v0.2.1) (2026-12-26)
+
+### Bug Fixes
+
+* **sudo-approve:** route promptd requests through the v2 token CLI ([5167751](https://github.com/tinoy1336/pi-extensions/commit/5167751e5786c76e6bd8ac39e4817b8225e21e6e))
+
 ## [0.2.0](https://github.com/tinoy1336/pi-extensions/compare/sudo-approve-v0.1.0...sudo-approve-v0.2.0) (2026-09-26)
 
 ### Features
