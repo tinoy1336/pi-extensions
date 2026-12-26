@@ -36,8 +36,10 @@ import { classify, rpc, spawnParams } from "./launch.ts";
 import * as leases from "./leases.ts";
 import * as mode from "./mode.ts";
 import {
+	boundedSummary,
 	claimConflict,
 	clampTimeout,
+	completionNotice,
 	failureNotice,
 	isIdLike,
 	isNameLike,
@@ -51,7 +53,7 @@ import {
 	runProvablyGone,
 	serializeTask,
 } from "./predicates.ts";
-import { releaseClaim, withdrawClaim } from "./release.ts";
+import { releaseClaim, releaseSettledClaim } from "./release.ts";
 import * as retire from "./retire.ts";
 import * as roster from "./roster.ts";
 import { FOREMAN_SECTION } from "./section.ts";
@@ -59,6 +61,7 @@ import {
 	adoptionCandidates,
 	cancelSteerRequest,
 	controlState,
+	finalAssistantText,
 	formatContext,
 	human,
 	isLiveRow,
@@ -74,6 +77,7 @@ import {
 	type RunRecord,
 	type RunRow,
 	readRunRecord,
+	resolveReportPath,
 	resumeFailureKind,
 	rowCurrentTool,
 	rowFromRunRecord,
@@ -339,8 +343,22 @@ export default function (pi: ExtensionAPI): void {
 	 * And the harness's own view is pulled back into line whenever it has drifted, so the
 	 * registry cannot keep re-growing the set behind the filter above.
 	 */
-	pi.on("tool_call", (_e: unknown, ctx: Ctx) => {
+	pi.on("tool_call", (event: unknown, ctx: Ctx) => {
 		try {
+			// Retain validated approval evidence BEFORE pi-subagents' subagent_reply
+			// deletes the request file, so a widen running after or beside the reply
+			// still resolves the same approval from fleet's own store.
+			const ev = event as { toolName?: unknown } | undefined;
+			if (ev?.toolName === "subagent_reply") {
+				const sessionNow = sid(ctx);
+				if (sessionNow !== "unknown-session" && mode.isOn(sessionNow)) {
+					const crew = roster.load(sessionNow).crew.map((w) => ({
+						name: w.name,
+						runIds: [w.asyncRunId, ...w.runIds],
+					}));
+					supervisor.snapshotReplyApprovals({ crew });
+				}
+			}
 			if (appliedSet.length === 0) return undefined;
 			const active = toolSet.getActiveTools();
 			// Removes STRAYS only. It must never strip a legitimate member of the fourteen
@@ -465,6 +483,7 @@ export default function (pi: ExtensionAPI): void {
 					// The vocabulary matches the run's real outcome: a failed run is
 					// reported as failed, never rounded up to `completed`.
 					w.state = term;
+					releaseSettledClaim(ioRoot(), w);
 					if (term === "completed") boardCompletions.push(w);
 					changed = true;
 				} else if (isLiveRow(row)) {
@@ -480,6 +499,8 @@ export default function (pi: ExtensionAPI): void {
 				) {
 					w.state = term ?? (isLiveRow(row) ? "live" : "completed");
 					if (w.state === "completed") boardCompletions.push(w);
+					if (w.state === "completed" || w.state === "failed" || w.state === "stopped")
+						releaseSettledClaim(ioRoot(), w);
 					w.notResumableReason = null;
 					changed = true;
 				}
@@ -487,6 +508,12 @@ export default function (pi: ExtensionAPI): void {
 			// A worker whose run the machine destroyed holds its claim for nobody: no row,
 			// no surviving record, no process. Release it before the rows are rendered, and
 			// close the board rows the retirement leaves behind.
+			// One rule for settled workers: release any guard claim still carrying
+			// ownership, in both the roster and the guard.
+			for (const w of r.crew) {
+				if (w.state === "completed" || w.state === "failed" || w.state === "stopped")
+					releaseSettledClaim(ioRoot(), w);
+			}
 			const released = releaseGoneRuns(r, rows);
 			if (released.length) {
 				boardRetirements.push(...released);
@@ -514,6 +541,7 @@ export default function (pi: ExtensionAPI): void {
 					name: w.name,
 					state: w.state,
 					scope: w.scope,
+					...(w.originalScope ? { originalScope: w.originalScope } : {}),
 					// Measured from the STATUS row when it is known (the roster's own
 					// stamp is only "time since hire"); null = unknown, not zero.
 					idleSeconds: last !== null ? Math.max(0, Math.round((Date.now() - last) / 1000)) : null,
@@ -582,6 +610,7 @@ export default function (pi: ExtensionAPI): void {
 						name: c.name,
 						state: c.state,
 						scope: c.scope,
+						...("originalScope" in c && c.originalScope ? { originalScope: c.originalScope } : {}),
 						idleSeconds: c.idleSeconds,
 						context: c.context,
 						spentTokens: c.spentTokens,
@@ -882,6 +911,7 @@ export default function (pi: ExtensionAPI): void {
 				if (kind === "no-session") {
 					pick.state = "not-resumable";
 					pick.notResumableReason = reply.error?.message ?? "unknown";
+					releaseSettledClaim(ioRoot(), pick);
 					roster.save(r);
 					return ok(
 						json({
@@ -1119,6 +1149,7 @@ export default function (pi: ExtensionAPI): void {
 				return {
 					name: w.name,
 					scope: w.scope,
+					...(w.originalScope ? { originalScope: w.originalScope } : {}),
 					state: w.state,
 					asyncRunId: w.asyncRunId,
 					runIds: [...w.runIds],
@@ -1543,6 +1574,7 @@ export default function (pi: ExtensionAPI): void {
 				w.hiredAt = sw.hiredAt ?? Date.now();
 				w.lastActivityAt = sw.lastActivityAt;
 				w.reportPath = sw.reportPath;
+				if (sw.originalScope) w.originalScope = sw.originalScope;
 				w.state = live
 					? "live"
 					: (terminalWorkerState(rec.state ?? undefined) ??
@@ -1861,6 +1893,7 @@ export default function (pi: ExtensionAPI): void {
 				state: w.state,
 				runState: row?.state ?? rec?.state ?? null,
 				scope: w.scope,
+				...(w.originalScope ? { originalScope: w.originalScope } : {}),
 				elapsedSeconds: Math.round(elapsedMs / 1000),
 				elapsed: human(elapsedMs),
 				currentTool: tool,
@@ -2087,7 +2120,7 @@ export default function (pi: ExtensionAPI): void {
 				const rowNow = rowsNow.find((x) => x.id === w.asyncRunId);
 				const termNow = terminalWorkerState(rowNow?.state);
 				if (termNow !== null) {
-					withdrawClaim(ioRoot(), w);
+					releaseSettledClaim(ioRoot(), w);
 					w.state = termNow;
 					roster.save(r);
 					const completed = termNow === "completed" ? await closeCompletedRows(r, [w]) : [];
@@ -2105,7 +2138,7 @@ export default function (pi: ExtensionAPI): void {
 				}
 				if (stopPendingMessage(reply.error?.message)) {
 					if (pausedRunProcessGone(w.asyncRunId, rowNow?.state)) {
-						withdrawClaim(ioRoot(), w);
+						releaseSettledClaim(ioRoot(), w);
 						w.state = "stopped";
 						roster.save(r);
 						return ok(
@@ -2157,7 +2190,7 @@ export default function (pi: ExtensionAPI): void {
 				);
 			}
 			if (rowTerminal !== null) {
-				withdrawClaim(ioRoot(), w);
+				releaseSettledClaim(ioRoot(), w);
 				w.state = rowTerminal;
 				roster.save(r);
 				const completed = rowTerminal === "completed" ? await closeCompletedRows(r, [w]) : [];
@@ -2220,7 +2253,7 @@ export default function (pi: ExtensionAPI): void {
 			if (w.state === "retiring" || w.state === "retired")
 				return refuse(
 					action,
-					`${w.name} is ${w.state} — no new tasks; its heap awaits a replacement.`,
+					`${w.name} is ${w.state} — a ${w.state} worker takes no new tasks; its heap awaits a replacement. Hire a replacement under a new name, or revive this name with \`fleet hire name:"${w.name}" scope:"..."\`.`,
 				);
 			if (w.state === "failed" || w.state === "stopped")
 				return refuse(
@@ -2539,25 +2572,17 @@ export default function (pi: ExtensionAPI): void {
 			if (w.state === "retiring" || w.state === "retired")
 				return refuse(
 					action,
-					`${w.name} is ${w.state} — no new tasks; its heap awaits a replacement.`,
+					`${w.name} is ${w.state} — a ${w.state} worker takes no new tasks. Hire a replacement under a new name, or revive this name with \`fleet hire name:"${w.name}" scope:"..."\`: the old record moves to superseded and its claims reset.`,
 				);
 			if (w.state === "not-resumable") {
 				return refuse(
 					action,
-					`${w.name} is not-resumable (its run cannot be continued)${w.notResumableReason ? `: ${w.notResumableReason}` : ""}; hire a replacement.`,
+					`${w.name} is not-resumable (its run cannot be continued)${w.notResumableReason ? `: ${w.notResumableReason}` : ""}; revive the name with \`fleet hire name:"${w.name}" scope:"..."\` (the old record moves to superseded), or hire a replacement.`,
 				);
 			}
 			const scope = typeof args.scope === "string" ? args.scope.trim() : "";
 			if (!scope)
-				return refuse(
-					action,
-					`assign needs scope — a worker is bound to the scope it was hired for ('${w.scope}').`,
-				);
-			if (scope !== w.scope)
-				return refuse(
-					action,
-					`scope mismatch: '${scope}' is not ${w.name}'s scope ('${w.scope}'). Assign within a worker's scope, or hire for the new one.`,
-				);
+				return refuse(action, `assign needs scope — a worker's current scope is '${w.scope}'.`);
 			const decl = declared(args);
 			if (decl.error) return refuse(action, decl.error);
 			const timeoutErr = clampTimeout(args.timeoutMs as number | undefined);
@@ -2587,7 +2612,10 @@ export default function (pi: ExtensionAPI): void {
 			if (verdict.kind === "live")
 				return refuse(
 					action,
-					`${w.name} is live (running/queued) — steer it instead of assigning: fleet.steer name:'${w.name}'.`,
+					`${w.name} is live (running/queued) — steer it instead of assigning: fleet.steer name:'${w.name}'.` +
+						(scope !== w.scope
+							? ` A mid-run scope change to '${scope}' is refused; its scope stays '${w.scope}' until the run settles.`
+							: ""),
 				);
 			if (verdict.kind === "no-activity") {
 				return refuse(
@@ -2612,6 +2640,30 @@ export default function (pi: ExtensionAPI): void {
 					action,
 					`${w.name} idle ${human(verdict.measuredMs)} — outside the reuse window; its context is no longer warm. Hire a new worker for this scope, or retire ${w.name}.`,
 				);
+			// A settled warm worker may take a new scope label on reuse; a mid-run
+			// change is refused above with the scope left intact. The original is kept
+			// so roster/status can show both when they differ.
+			const previousScope = w.scope;
+			const scopeChanged = scope !== w.scope;
+			if (scopeChanged) {
+				if (w.state === "live")
+					return refuse(
+						action,
+						`${w.name} is live — a mid-run scope change from '${w.scope}' to '${scope}' is refused; steer it, or wait until it settles before assigning the new scope.`,
+					);
+				w.originalScope = w.originalScope ?? w.scope;
+				w.scope = scope;
+			}
+			// A settled run holds no guard claim (see release.ts); make that true before
+			// reading it, so a warm assign always declares its new owns instead of
+			// silently carrying a finished run's ownership into a different task.
+			if (
+				terminalWorkerState(rows.find((x) => x.id === w.asyncRunId)?.state) !== null ||
+				w.state === "completed" ||
+				w.state === "failed" ||
+				w.state === "stopped"
+			)
+				releaseSettledClaim(ioRoot(), w);
 			// Publish the scope this task will actually use, before the resume, so the
 			// worker's guard checks against the new claim rather than a stale one. A
 			// follow-up that names no paths CARRIES the claim the worker still holds:
@@ -2629,11 +2681,14 @@ export default function (pi: ExtensionAPI): void {
 			// resumed run from the worker record the roster already holds, so a resume
 			// carries the same envelope a hire does; pi-subagents' resume normaliser does
 			// not forward it, so the row keeps the crew name only once it does.
+			const resumeMessage = scopeChanged
+				? `read ~/.local/pi/foreman/worker.md and follow it; your name is ${w.name}, your scope is ${w.scope}\n${task.text}`
+				: task.text;
 			const reply = await rpc(pi, "resume", {
 				id: w.asyncRunId,
 				index: w.childIndex,
 				label: w.name,
-				message: task.text,
+				message: resumeMessage,
 			});
 			// (a failed resume names its condition below)
 			if (!reply.ok) {
@@ -2642,6 +2697,7 @@ export default function (pi: ExtensionAPI): void {
 				if (kind === "no-session") {
 					w.state = "not-resumable";
 					w.notResumableReason = reply.error?.message ?? fault.detail;
+					releaseSettledClaim(ioRoot(), w);
 					roster.save(r);
 					return ok(
 						json({
@@ -2696,6 +2752,9 @@ export default function (pi: ExtensionAPI): void {
 									"the resumed run's id could not be reconciled from the reply or the status snapshot — steer/retire refuse until fleet roster resolves it (they are never aimed at the dead pre-resume run).",
 							}),
 					state: "live",
+					scope: w.scope,
+					...(scopeChanged ? { previousScope } : {}),
+					...(w.originalScope ? { originalScope: w.originalScope } : {}),
 					reuse: {
 						decision: verdict.kind === "warm" ? "warm-resume" : "cold-resume",
 						measured:
@@ -2720,17 +2779,15 @@ export default function (pi: ExtensionAPI): void {
 		// it already carries, so the running worker's guard keeps accepting its writes — a
 		// reclaim is the only thing that moves the generation.
 		if (action === "widen") {
-			if (w.state !== "live")
+			if (!["live", "idle", "retiring", "completed", "failed", "stopped"].includes(w.state))
 				return refuse(
 					action,
-					`${w.name} is ${w.state} — only a live run's claim can be extended; a worker that is not working cannot discover new scope.`,
+					`${w.name} is ${w.state} — a ${w.state} worker holds no extendable claim; widening applies to a live or just-settled run whose approval is on record.`,
 				);
-			if (w.handleUnverified)
-				return refuse(
-					action,
-					`${w.name}'s run handle is unresolved, so the approval cannot be matched to its run — run fleet roster first.`,
-				);
-			if (!w.asyncRunId)
+			const lineage = [w.asyncRunId, ...w.runIds].filter(
+				(id): id is string => typeof id === "string" && id.length > 0,
+			);
+			if (lineage.length === 0)
 				return refuse(
 					action,
 					`${w.name} has no run id, so no supervisor channel can be found for it.`,
@@ -2741,18 +2798,26 @@ export default function (pi: ExtensionAPI): void {
 					action,
 					"widen needs reason — what the worker discovered, in the words the record will keep.",
 				);
-			const requestId = typeof args.requestId === "string" ? args.requestId.trim() : "";
-			if (!requestId)
+			const requestHandle = typeof args.requestId === "string" ? args.requestId.trim() : "";
+			if (!requestHandle)
 				return refuse(
 					action,
-					`widen needs requestId — the id of ${w.name}'s supervisor request that asked for this decision. An approval with no request behind it does not exist.`,
+					`widen needs requestId — the id, reply handle or printed label of ${w.name}'s supervisor request that asked for this decision. An approval with no request behind it does not exist.`,
 				);
 			const added = normalizeOwns(Array.isArray(args.owns) ? (args.owns as string[]) : []);
 			if (!added.ok) return refuse(action, added.message);
 			if (added.tokens.length === 0)
 				return refuse(action, "widen adds nothing: pass owns:[...] with the paths to add.");
-			const approval = supervisor.approvalFor(w.asyncRunId, requestId);
+			const approval = supervisor.resolveApproval({
+				runIds: lineage,
+				handle: requestHandle,
+				labels: [w.name, w.scope],
+			});
 			if (!approval.ok) return refuse(action, approval.message);
+			// Retain validated evidence so a later/parallel widen (or replay after a
+			// reply consumed the request) resolves the same approval.
+			supervisor.rememberApproval(approval, { worker: w.name });
+			const requestId = approval.request.id;
 			const conflict = claimConflict(roster.claims(r, w.name), added.tokens);
 			if (conflict) return refuse(action, overlapMessage(added.tokens, conflict));
 			const claim = readClaim(ioRoot(), w.name);
@@ -2798,7 +2863,9 @@ export default function (pi: ExtensionAPI): void {
 				added: grew,
 				reason,
 				requestId,
+				requestedAs: requestHandle,
 				requestReason: approval.request.reason,
+				approvalSource: approval.source,
 				owns: nextOwns,
 			});
 			return ok(
@@ -2808,7 +2875,12 @@ export default function (pi: ExtensionAPI): void {
 					worker: w.name,
 					added: grew,
 					reason,
-					authorisedBy: { requestId, requestReason: approval.request.reason },
+					authorisedBy: {
+						requestId,
+						requestedAs: requestHandle,
+						requestReason: approval.request.reason,
+						source: approval.source,
+					},
 					claims: { owns: nextOwns, exclusive: claim.exclusive },
 					nextLegalActions: nextLegal(w),
 				}),
@@ -2822,13 +2894,13 @@ export default function (pi: ExtensionAPI): void {
 		name: "fleet",
 		label: "Fleet",
 		description:
-			"Manage the named crew (foreman mode only). Replaces `subagent`: hire/assign/widen/claims/reassign/lease/status/rows/steer/interrupt/stop/cancel-steer/retire/review/roster by WORKER NAME — the tool owns name→run-id, measures idle time, decides warm reuse itself, and enforces one-writer and non-author review rules. hire REQUIRES a name and the CALLING MODEL supplies it: there is no default name pool, and a name is a person's first name (alice, bob), never a label for the work. A terminal name (retired, handed-off, not-resumable) can be reused by a fresh hire, which resets claims and keeps the old record in superseded. claims set|narrow|release edits a live claim; reassign moves owned paths between two workers; lease acquire|renew|release|status manages bounded exclusive tokens alongside lifetime exclusive claims. status gives one compact worker record and rows gives a one-line board summary. interrupt pauses a run, stop settles it directly through pi-subagents without a queued steer, and retire supports direct:true and closeRows:true. One action per assistant turn.",
+			"Manage the named crew (foreman mode only). Replaces `subagent`: hire/assign/widen/claims/reassign/lease/status/rows/steer/interrupt/stop/cancel-steer/retire/review/roster by WORKER NAME — the tool owns name→run-id, measures idle time, decides warm reuse itself, and enforces one-writer and non-author review rules. hire REQUIRES a name and the CALLING MODEL supplies it: there is no default name pool, and a name is a person's first name (alice, bob), never a label for the work. A terminal name (retired, handed-off, not-resumable) can be reused by a fresh hire, which revives that name: claims reset and the old record moves to superseded; assign/steer refuse a retired worker and point at that revive path. A settled warm assign may update scope but must declare its new owns. claims set|narrow|release edits a live claim; reassign moves owned paths between two workers; lease acquire|renew|release|status manages bounded exclusive tokens alongside lifetime exclusive claims. A settled run holds no claim or lease. status gives one compact worker record and rows gives a one-line board summary. interrupt pauses a run, stop settles it directly through pi-subagents without a queued steer, and retire supports direct:true and closeRows:true. One action per assistant turn.",
 		promptSnippet:
 			"Manage the named crew: hire, assign, widen, claims, reassign, lease, status, rows, steer, interrupt, stop, cancel-steer, retire, review, roster, items, handoff, adopt (foreman mode).",
 		promptGuidelines: [
 			"Use fleet for every crew action; fleet reviews never spawn a fresh worker and fleet decides warm reuse itself.",
 			"A crew crosses sessions only through fleet handoff (publish) then fleet adopt (take over) — adopt refuses while the predecessor session is alive.",
-			"A worker's claim grows only through widen, naming the requestId of its own supervisor request: an approval with no request behind it does not exist. Narrow or release paths with claims, reassign paths to another worker, and keep long-lived exclusivity separate from short build/restart/screen-input leases.",
+			"A worker's claim grows only through widen, naming its own supervisor request by exact id, reply handle or printed label: an approval with no request behind it does not exist, and validated evidence is retained before a reply consumes the request. Narrow or release paths with claims, reassign paths to another worker, and keep long-lived exclusivity separate from short build/restart/screen-input leases.",
 			"Use status name:<worker> for routine supervision instead of the full roster; retire with closeRows:true only when open rows are deliberately closed with an audit line, or direct:true when a wedged run must be stopped without a queued steer.",
 		],
 		// ONE flat object serves every action, so it declares no `required` name: a
@@ -2854,7 +2926,7 @@ export default function (pi: ExtensionAPI): void {
 				scope: Type.Optional(
 					Type.String({
 						description:
-							"hire/assign — the work slice. On assign it must match the worker's hired scope (a different scope means hire instead).",
+							"hire/assign — the work slice. A settled warm worker (idle/completed/failed/stopped) may take a new scope on assign; a mid-run scope change is refused. Roster and status show current scope plus the original when changed.",
 					}),
 				),
 				task: Type.Optional(
@@ -2884,7 +2956,7 @@ export default function (pi: ExtensionAPI): void {
 				requestId: Type.Optional(
 					Type.String({
 						description:
-							"widen — the id of the worker's supervisor request that asked for this decision; cancel-steer — the queued steer request id to remove before the runner consumes it.",
+							"widen — the id, reply handle, channel handle or printed human label of the worker's supervisor request that asked for this decision (exact id or unambiguous alias across the worker's run lineage); cancel-steer — the queued steer request id to remove before the runner consumes it.",
 					}),
 				),
 				exclusive: Type.Optional(
@@ -3395,9 +3467,10 @@ export default function (pi: ExtensionAPI): void {
 
 	function overlapMessage(
 		want: string[],
-		c: { owner: string; path: string; since: number },
+		c: { owner: string; path: string; since: number; wanted?: string },
 	): string {
-		return `refused: '${want[0]}' overlaps ${c.owner}'s live claim '${c.path}' (since ${new Date(c.since).toLocaleTimeString()}).`;
+		const token = c.wanted ?? want.find((w) => w === c.path) ?? want[0];
+		return `refused: '${token}' overlaps ${c.owner}'s live claim '${c.path}' (since ${new Date(c.since).toLocaleTimeString()}).`;
 	}
 
 	/** The lines every hired worker reads first: the protocol document, its own
@@ -3434,6 +3507,8 @@ export default function (pi: ExtensionAPI): void {
 			status?: string;
 			state?: string;
 			success?: boolean;
+			summary?: string;
+			output?: string;
 		}>;
 	}
 
@@ -3489,8 +3564,8 @@ export default function (pi: ExtensionAPI): void {
 		const record = runFailureCause(completionSessionFile(p, runId));
 		if (record) parts.push(record);
 		else {
-			const summary = typeof p.summary === "string" ? p.summary.trim() : "";
-			if (summary && summary !== "(no output)") parts.push(`last output: ${summary.slice(0, 240)}`);
+			const summary = boundedSummary(p.summary, 240);
+			if (summary && summary !== "(no output)") parts.push(`last output: ${summary}`);
 		}
 		if (parts.length === 0)
 			parts.push(
@@ -3504,6 +3579,24 @@ export default function (pi: ExtensionAPI): void {
 	 * the worker carries a `failure` the roster reports, and the foreman gets a
 	 * notice carrying the cause pi-subagents' notice drops. Never throws.
 	 */
+	/** The final summary a completion payload or child transcript retains. */
+	function completionSummary(
+		p: CompletionPayload,
+		runId: string,
+		sessionFile: string | null,
+	): string | null {
+		const results = p.results ?? [];
+		const child =
+			results.find((r) => r.runId === runId) ??
+			(results.length === 1 ? results[0] : undefined) ??
+			results[0];
+		for (const value of [p.summary, child?.summary, child?.output]) {
+			if (typeof value === "string" && value.trim() && value.trim() !== "(no output)")
+				return value.trim();
+		}
+		return finalAssistantText(sessionFile)?.trim() || null;
+	}
+
 	async function onAsyncComplete(payload: unknown): Promise<void> {
 		try {
 			if (!alive) return;
@@ -3532,9 +3625,34 @@ export default function (pi: ExtensionAPI): void {
 			// lag reality (observed live: five finished workers all still reading live).
 			if (!outcome) {
 				if (w.state === "live" || w.state === "idle") {
+					trackRun(w);
+					const record = completionSessionFile(p, runId);
+					const summary = completionSummary(p, runId, record);
 					w.state = "completed";
 					w.lastActivityAt = Date.now();
+					w.reportPath =
+						reportPathFor(w, session, { sessionFile: record, summary }) ?? w.reportPath;
+					releaseSettledClaim(ioRoot(), w);
 					roster.save(r);
+					const child = (p.results ?? []).find((r) => r.runId === runId) ?? p.results?.[0];
+					pi.sendMessage(
+						{
+							customType: "fleet-complete",
+							content: completionNotice({
+								name: w.name,
+								scope: w.scope,
+								outcome: "completed",
+								exitState: p.state ?? "completed",
+								exitCode: p.exitCode ?? child?.exitCode,
+								processSignal: p.processSignal ?? child?.processSignal,
+								reportPath: w.reportPath,
+								summary,
+								record,
+							}),
+							display: true,
+						},
+						{ triggerTurn: false },
+					);
 					const boardOut = await closeCompletedRows(r, [w]);
 					const bs = boardSession();
 					const remaining = bs ? await board.openRowsFor(bs, w.name) : [];
@@ -3544,7 +3662,7 @@ export default function (pi: ExtensionAPI): void {
 								customType: "fleet-board",
 								content: remaining.length
 									? `Crew worker **${w.name}** completed but still owns ${remaining.length} open board ${remaining.length === 1 ? "row" : "rows"}: ${remaining.map((row) => `#${row.id} "${row.subject}"`).join(", ")}. Run \`fleet rows name:"${w.name}"\` or close them before retiring.`
-									: `Crew worker **${w.name}** completed; fleet closed its stale open board rows with the run artifact path.`,
+									: `Crew worker **${w.name}** completed; fleet closed its stale open board rows (report: ${w.reportPath ?? "none recorded"}).`,
 								display: true,
 							},
 							{ triggerTurn: false },
@@ -3555,11 +3673,15 @@ export default function (pi: ExtensionAPI): void {
 			}
 			trackRun(w);
 			const reason = completionCause(p, runId, outcome);
+			const record = completionSessionFile(p, runId);
+			const summary = completionSummary(p, runId, record);
 			w.state = outcome;
 			w.failure = { at: Date.now(), status: outcome, reason };
 			w.lastActivityAt = Date.now();
+			w.reportPath = reportPathFor(w, session, { sessionFile: record, summary }) ?? w.reportPath;
+			releaseSettledClaim(ioRoot(), w);
 			roster.save(r);
-			const record = completionSessionFile(p, runId);
+			const child = (p.results ?? []).find((r) => r.runId === runId) ?? p.results?.[0];
 			// Parent-facing: the same event pi-subagents notices on, answered with the
 			// cause it drops. No triggerTurn — pi-subagents already wakes the foreman on
 			// a non-completed run, and calling prompt() from here would re-enter the
@@ -3573,6 +3695,11 @@ export default function (pi: ExtensionAPI): void {
 						outcome,
 						reason,
 						record,
+						reportPath: w.reportPath,
+						summary,
+						exitState: p.state ?? outcome,
+						exitCode: p.exitCode ?? child?.exitCode,
+						processSignal: p.processSignal ?? child?.processSignal,
 					}),
 					display: true,
 				},
@@ -3767,18 +3894,33 @@ export default function (pi: ExtensionAPI): void {
 		return out;
 	}
 
-	/** The best report path available for a worker: its roster field, the newest
-	 *  ledger artifact naming it, then the last run's recorded artifact locations. */
-	function reportPathFor(w: roster.Worker, session: string): string | null {
-		if (w.reportPath) return w.reportPath;
+	/** The best EXISTING report file available for a worker: its roster field, the
+	 *  newest ledger artifact naming it, a report inside the run's artifacts
+	 *  directory, or a path named by its final summary/transcript. A directory or the
+	 *  run's own output log is never returned as the report path. */
+	function reportPathFor(
+		w: roster.Worker,
+		session: string,
+		opts: { sessionFile?: string | null; summary?: string | null } = {},
+	): string | null {
 		const ledger = items.listItems(session);
+		const ledgerArtifacts: string[] = [];
 		for (let i = ledger.length - 1; i >= 0; i--) {
 			const it = ledger[i];
 			if (it.worker === w.name && typeof it.artifact === "string" && it.artifact.trim())
-				return it.artifact.trim();
+				ledgerArtifacts.push(it.artifact.trim());
 		}
 		const last = lastRunOutcome(w.runIds);
-		return last?.artifactsDir ?? last?.outputFile ?? null;
+		const rec = readRunRecord(w.asyncRunId);
+		return resolveReportPath({
+			reportPath: w.reportPath,
+			ledgerArtifacts,
+			outputFile: last?.outputFile ?? rec?.outputFile,
+			artifactsDir: last?.artifactsDir ?? rec?.artifactsDir,
+			sessionFile: opts.sessionFile ?? rec?.sessionFile ?? runSessionFile(w.asyncRunId),
+			summary: opts.summary ?? null,
+			cwd: rec?.cwd,
+		});
 	}
 
 	async function closeCompletedRows(

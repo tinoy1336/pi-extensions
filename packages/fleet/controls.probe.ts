@@ -10,6 +10,7 @@ import { mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from "node:
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { globOverlap } from "@tinoy/pi-ext-lib";
+import { readClaim, writeClaim } from "@tinoy/pi-io-guard/claims.ts";
 import { openRowsOf, planClosures, rowWorker } from "./board.ts";
 import { workerBrief } from "./brief.ts";
 import {
@@ -19,7 +20,14 @@ import {
 	pathWithinClaim,
 	removeClaimPaths,
 } from "./claim-ops.ts";
-import { failureNotice, providerBillingFailure } from "./predicates.ts";
+import {
+	boundedSummary,
+	claimConflict,
+	completionNotice,
+	failureNotice,
+	providerBillingFailure,
+	resumeClaim,
+} from "./predicates.ts";
 
 const scratch = mkdtempSync(join(tmpdir(), "pi-fleet-controls-probe-"));
 process.env.HOME = join(scratch, "home");
@@ -103,6 +111,63 @@ try {
 			!providerBillingFailure("exit code 1") &&
 			!providerBillingFailure("printed billing table"),
 	);
+	const firstSentence = "First sentence is short. ";
+	const verbose = `${firstSentence}${"Second sentence keeps going with details ".repeat(30)}`;
+	const bounded = boundedSummary(verbose, 160);
+	check(
+		"bounded summary keeps whole sentences within its limit",
+		bounded !== null && bounded.length <= 160 && bounded.endsWith("."),
+		bounded ?? "null",
+	);
+	const longWord = boundedSummary("x".repeat(100), 40);
+	check(
+		"bounded summary never cuts mid-word",
+		longWord !== null && longWord.length <= 40 && longWord.endsWith("…"),
+		longWord ?? "null",
+	);
+	const completedNotice = completionNotice({
+		name: "alice",
+		scope: "fleet tooling",
+		outcome: "completed",
+		exitState: "completed",
+		exitCode: 0,
+		reportPath: "/tmp/report.md",
+		summary: verbose,
+		record: "/tmp/run/session.jsonl",
+	});
+	check(
+		"completion notice leads with outcome, exit state and report path",
+		completedNotice.includes("**alice** completed") &&
+			completedNotice.includes("state: completed") &&
+			completedNotice.includes("exit code: 0") &&
+			completedNotice.includes("Report: /tmp/report.md") &&
+			completedNotice.length < verbose.length,
+	);
+	const failedWithReport = completionNotice({
+		name: "alice",
+		outcome: "failed",
+		reason: "exit code 1",
+		reportPath: "/tmp/report.md",
+		summary: firstSentence.trim(),
+		record: null,
+	});
+	check(
+		"failed completion notice carries report and bounded summary",
+		failedWithReport.includes("Report: /tmp/report.md") &&
+			failedWithReport.includes("Summary: First sentence is short.") &&
+			failedWithReport.includes("(not retained)"),
+	);
+
+	// ── conflict names the actual wanted token ──────────────────────────────
+	const collision = claimConflict(
+		[{ path: "a/**", owner: "alice", since: 1 }],
+		["b.ts", "a/inside.ts"],
+	);
+	check(
+		"claimConflict returns the wanted token that actually collided",
+		collision !== null && collision.wanted === "a/inside.ts" && collision.owner === "alice",
+		JSON.stringify(collision),
+	);
 
 	// ── claim narrowing and moves ────────────────────────────────────────────
 	console.log("claim operations");
@@ -161,9 +226,99 @@ try {
 		broadClaimWarnings(["crates/dock/src/a.ts"]).length === 0,
 	);
 
+	// ── claim lifetime and report path resolution ─────────────────────────────
+	console.log("claim lifetime and report path");
+	const roster = await import("./roster.ts");
+	const release = await import("./release.ts");
+	const statusModule = await import("./status.ts");
+	for (const state of ["completed", "failed", "stopped", "retired", "not-resumable"] as const) {
+		const w = roster.newWorker("alice", "fleet");
+		w.state = state;
+		check(`${state} holds no roster claim`, !roster.holdsClaim(w));
+	}
+	for (const state of ["live", "idle", "retiring"] as const) {
+		const w = roster.newWorker("alice", "fleet");
+		w.state = state;
+		check(`${state} keeps its roster claim`, roster.holdsClaim(w));
+	}
+	const ioRootPath = join(scratch, "io");
+	writeClaim(
+		ioRootPath,
+		{ worker: "alice", sessionId: "s1", scope: "fleet", owns: ["a.ts"], exclusive: ["build"] },
+		2,
+	);
+	const leasesModule = await import("./leases.ts");
+	leasesModule.acquireLease({ token: "build", worker: "alice", sessionId: "s1", ttlSeconds: 60 });
+	const settled = roster.newWorker("alice", "fleet");
+	settled.state = "completed";
+	settled.owns = ["a.ts"];
+	const settledRoster = roster.fresh("s1");
+	settledRoster.crew.push(settled);
+	check(
+		"a completed worker's claim is skipped by roster conflict checks",
+		roster.claims(settledRoster).length === 0,
+	);
+	release.releaseSettledClaim(ioRootPath, settled);
+	check(
+		"releaseSettledClaim releases the worker's active leases",
+		leasesModule.listActiveLeases().filter((l) => l.worker === "alice").length === 0,
+	);
+	const afterSettle = readClaim(ioRootPath, "alice");
+	check(
+		"releaseSettledClaim clears guard ownership at the next generation without a reclaim marker",
+		afterSettle !== null &&
+			afterSettle.owns.length === 0 &&
+			afterSettle.exclusive.length === 0 &&
+			afterSettle.generation === 3 &&
+			afterSettle.reclaimedAt === undefined,
+		JSON.stringify(afterSettle),
+	);
+	const explicitOwns = resumeClaim(afterSettle, { owns: ["b.ts"], exclusive: [] }, "alice");
+	check(
+		"a warm assign with explicit owns can publish a new claim after release",
+		!("error" in explicitOwns) && explicitOwns.owns.join(",") === "b.ts",
+	);
+	const emptyFollowUp = resumeClaim(afterSettle, { owns: [], exclusive: [] }, "alice");
+	check("a warm assign naming no owns after release is refused", "error" in emptyFollowUp);
+
+	const reportDir = join(scratch, "artifacts");
+	const reportFile = join(reportDir, "report.md");
+	const runLog = join(reportDir, "output-0.log");
+	const reportSession = join(scratch, "child-session.jsonl");
+	mkdirSync(reportDir, { recursive: true });
+	writeFileSync(reportFile, "report body\n");
+	writeFileSync(runLog, "run log\n");
+	writeFileSync(join(reportDir, "alice_worker_output.md"), "composed output\n");
+	writeFileSync(
+		reportSession,
+		`${JSON.stringify({ message: { role: "assistant", content: [{ type: "text", text: `Done. Report: ${reportFile}\nSummary line.` }] } })}\n`,
+	);
+	check(
+		"report resolution rejects a directory and the run log, then finds the report file",
+		statusModule.resolveReportPath({
+			reportPath: reportDir,
+			outputFile: runLog,
+			artifactsDir: reportDir,
+		}) === reportFile,
+	);
+	check(
+		"report resolution reads a path named in the run's final transcript",
+		statusModule.resolveReportPath({
+			outputFile: runLog,
+			sessionFile: reportSession,
+		}) === reportFile,
+	);
+	check(
+		"report resolution returns nothing rather than a directory or run log",
+		statusModule.resolveReportPath({
+			outputFile: runLog,
+			artifactsDir: join(scratch, "empty-artifacts"),
+		}) === null,
+	);
+
 	// ── leases ───────────────────────────────────────────────────────────────
 	console.log("leaseable exclusive tokens");
-	const leases = await import("./leases.ts");
+	const leases = leasesModule;
 	const leasePath = join(scratch, "leases.json");
 	const t0 = 1_800_000_000_000;
 	const first = leases.acquireLease(

@@ -49,17 +49,26 @@ answers that the worker's rows stay open. The `the board needs @juicesharp/rpiv-
 is not installed` text is produced only when the resolution itself reports the neighbour
 absent, and a new caller of the board awaits the warm-up rather than sampling it.
 
-**A claim grows only through a supervisor approval.** The `widen` action extends a live
-worker's claim with the paths that worker discovered mid-task. It requires the id of the
-worker's own supervisor request — the file pi-subagents wrote for that run under
-`<temp root>/supervisor-channels/<run>-<agent>-<childIndex>/requests/` — and refuses a
-request that is missing, belongs to another run, asks for no decision (`progress_update`),
-or has expired. The extension goes through io-guard's `writeClaim` at the generation the
-claim already carries, so the running worker's guard accepts its next write, and the roster
-carries the added paths so the overlap check sees them. Each extension is logged to the hook
-log with the worker, the paths added and the reason. Nothing widens on its own: a write
-refusal, the guard and the worker itself extend nothing, and only `owns` grows — `exclusive`
-is untouched.
+**A claim grows only through a supervisor approval.** The `widen` action extends a worker's
+claim with the paths that worker discovered mid-task. It resolves the worker's own
+supervisor request by exact id, reply/channel handle, unique id prefix or printed human
+label against that worker's run lineage (including prior run ids after a resume or
+adoption), reading the files pi-subagents writes under
+`<temp root>/supervisor-channels/<run>-<agent>-<childIndex>/requests/` and validating the
+channel directory shape, request type, `expectsReply`, `need_decision`/`interview_request`
+reason, expiry and run lineage. A progress update, an expired request, a foreign run's
+request or an ambiguous label is refused by name. pi-subagents deletes a request when
+`subagent_reply` answers it, so fleet snapshots every validated live approval into its own
+store (`~/.local/pi/foreman/supervisor-approvals/`) from the `subagent_reply` tool-call hook
+before the reply consumes the request; a widen that runs after or beside the reply resolves
+that snapshot, and a widen for an approved worker whose run just settled still succeeds
+while the request is unexpired. Fleet never writes into pi-subagents' channel directory.
+The extension goes through io-guard's `writeClaim` at the generation the claim already
+carries, so the running worker's guard accepts its next write, and the roster carries the
+added paths so the overlap check sees them. Each extension is logged to the hook log with
+the worker, the paths added and the reason. Nothing widens on its own: a write refusal, the
+guard and the worker itself extend nothing, and only `owns` grows — `exclusive` is
+untouched.
 
 **A reclaimed claim is refused before the write.** `writeClaim` rebuilds the record from
 its arguments, so it drops `reclaimedAt`, and an extension that reached it would revive
@@ -77,6 +86,19 @@ rather than being undone by a resume. What the dispatcher cannot trust refuses t
 a reclaimed claim is never restored, and a task naming no paths against a record with
 nothing to carry is refused with the declaration to pass, because starting a run that
 cannot write is the same failure one step later.
+
+**A settled run holds no claim or lease; a warm assign declares its own.** One lifecycle
+rule applies in both the roster and the guard: `completed`, `failed`, `stopped`, `retired`
+and `not-resumable` rows hold no write claim and no active lease, so a finished lane never
+blocks another worker's hire, assign, reassign or lease. On every terminal transition fleet
+releases the worker's leases and clears the guard record to empty ownership at the next
+generation (without marking it reclaimed), and the roster conflict check skips the row on
+the same rule. A warm `assign` to that worker therefore cannot carry a finished run's
+ownership: it must declare the follow-up's `owns` (or `exclusive`) explicitly, and an empty
+declaration is refused with the declaration to pass. A foreman reclaim (`io_status reclaim`
+or retirement) still withdraws ownership with a reclaimed marker that a resume never
+restores; reviving a retired name is a fresh `hire`, which moves the old record to
+`superseded` and publishes fresh ownership.
 
 **Claims narrow, release and move without retirement.** `claims` with `op` `set`, `narrow`,
 `release` or `list` edits a live worker's owns and exclusive tokens while preserving the
@@ -97,20 +119,39 @@ the run settles, the worker's claim and leases release, and a still-settling run
 request by its `requestId`. `retire` also accepts `direct: true`, which uses stop instead
 of the clock-out steer, and `closeRows: true`, which closes open board rows with an audit
 line instead of refusing. A worker whose run completed successfully auto-closes its stale
-open rows and records the artifact path in the row description; a completion notice warns
-when rows remain open because the board could not be written. A provider/billing failure
-is labelled in the completion notice with the warm `fleet assign` resume command, since
-its name, claim and working tree stay in place. `status` returns one compact
-record per worker (state, current tool, elapsed, claims, leases, open board rows, last
-report path and queued steer count), `rows` returns a one-line board summary, and `roster`
-defaults to a compact summary with full records behind `detail: "full"`.
+open rows and records the artifact path in the row description. Completion notices
+(`fleet-complete` for success and `fleet-failure` for a failed/stopped run) lead with the
+outcome and exit state (state, exit code, signal when present), carry an explicit resolved
+report path and a bounded final summary that keeps whole sentences, and name the warm
+`fleet assign` resume command for a provider/billing fault since its name, claim and
+working tree stay in place. Report resolution prefers an existing report file — roster
+field, ledger artifact, a report file inside the run's artifacts directory, or a path named
+by the final summary or child transcript — and never reports a directory or the run's own
+output log as the report path; it is recorded on the worker when a completion resolves it.
+`claims set|narrow|release` and `reassign` edit ownership while live only; a settled
+worker's claim is empty until its next assign. `status` returns one compact record per
+worker (state, current tool, elapsed, current scope and original scope when changed,
+claims, leases, open board rows, last report path and queued steer count), `rows` returns a
+one-line board summary, and `roster` defaults to a compact summary with full records behind
+`detail: "full"`.
+
+**Warm reuse may relabel a settled worker; mid-run scope changes are refused.** `assign`
+to a settled warm worker (`idle`, `completed`, `failed`, `stopped`) may pass a new `scope`:
+the roster, handoff sheet and status show the current scope, keep the hired scope as
+`originalScope` when it changed, and the resumed task message carries the updated scope.
+A live run's scope is immutable: `assign` refuses a mid-run scope change with a message
+naming the current scope, and steering never widens or rebuilds a claim. A settled warm
+worker also needs an explicit `owns` declaration because its previous run's claim was
+released on settlement.
 
 **Terminal names are reusable.** A fresh `hire` under a name whose record is `retired`,
-`handed-off` or `not-resumable` replaces the old worker with a new process and fresh
-claims; the old record moves to `superseded`. Live, idle and resumable records still
-refuse reuse. Every generated worker brief now carries the bounded-command rule, the
-read/grep file-tool rule, the no-home-scan rule and the test-isolation rule for stubbing
-`xdg-open`, `notify-send`, `systemctl` and route/socket clients.
+`handed-off` or `not-resumable` revives that name: it replaces the old worker with a new
+process and fresh claims, and the old record moves to `superseded`. Live, idle and
+resumable records still refuse reuse. `assign` and `steer` refuse a retired worker and name
+that revive path explicitly, so retirement is not a dead end and is not silently undone by
+an assign. Every generated worker brief carries the bounded-command rule, the read/grep
+file-tool rule, the no-home-scan rule and the test-isolation rule for stubbing `xdg-open`,
+`notify-send`, `systemctl` and route/socket clients.
 
 **Adoption carries board and ledger state.** `fleet handoff` writes sheet version 2 with
 the crew plus the complete rpiv-todo board snapshot (tasks including tombstones, `nextId`,

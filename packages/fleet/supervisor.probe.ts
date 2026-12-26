@@ -6,10 +6,16 @@
  * Uses a scratch PI_SUBAGENTS_TEMP_ROOT and HOME so no live channel or mode file is
  * touched.
  */
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { approvalFor } from "./supervisor.ts";
+import {
+	approvalFor,
+	approvalSnapshotPath,
+	resolveApproval,
+	snapshotLiveApprovals,
+	snapshotReplyApprovals,
+} from "./supervisor.ts";
 
 const scratch = mkdtempSync(join(tmpdir(), "pi-fleet-supervisor-probe-"));
 process.env.HOME = join(scratch, "home");
@@ -80,6 +86,222 @@ try {
 	check("approvalFor refuses a request from another run", !wrongRun.ok);
 	const progress = approvalFor("run-1", "req-progress", 1_500);
 	check("approvalFor refuses a progress update", !progress.ok);
+
+	// ── aliases, printed labels, prior run lineage and reply snapshots ──────────
+	const labelChannel = join(
+		process.env.PI_SUBAGENTS_TEMP_ROOT,
+		"supervisor-channels",
+		"run-2-worker-0",
+	);
+	mkdirSync(join(labelChannel, "requests"), { recursive: true });
+	mkdirSync(join(labelChannel, "replies"), { recursive: true });
+	const labelRequest = join(labelChannel, "requests", "req-human.json");
+	writeFileSync(
+		labelRequest,
+		JSON.stringify({
+			type: "subagent.supervisor.request",
+			id: "req-human",
+			runId: "run-2",
+			agent: "worker",
+			childIndex: 0,
+			childTarget: "subagent-worker-run-2-1",
+			reason: "interview_request",
+			message: "choose a scope",
+			expectsReply: true,
+			expiresAt: 5_000,
+		}),
+	);
+	const byLabel = resolveApproval({
+		runIds: ["run-new", "run-2"],
+		handle: "dora-files-tests-2",
+		labels: ["dora-files-tests-2"],
+		now: 1_500,
+	});
+	check(
+		"a printed human label resolves the worker's request",
+		byLabel.ok && byLabel.request.id === "req-human",
+	);
+	const byHandle = resolveApproval({
+		runIds: ["run-new", "run-2"],
+		handle: "subagent-worker-run-2-1",
+		labels: ["dora-files-tests-2"],
+		now: 1_500,
+	});
+	check(
+		"a reply/channel handle resolves the request",
+		byHandle.ok && byHandle.request.id === "req-human",
+	);
+	const byPrefix = resolveApproval({
+		runIds: ["run-new", "run-2"],
+		handle: "req-hu",
+		now: 1_500,
+	});
+	check(
+		"a unique id prefix resolves the request",
+		byPrefix.ok && byPrefix.request.id === "req-human",
+	);
+
+	const saved = snapshotLiveApprovals({
+		runIds: ["run-new", "run-2"],
+		worker: "dora-files-tests-2",
+		now: 1_500,
+	});
+	check("snapshotLiveApprovals retains validated evidence", saved === 1, String(saved));
+	unlinkSync(labelRequest); // pi-subagents delete the request when subagent_reply writes the reply
+	const afterReply = resolveApproval({
+		runIds: ["run-new", "run-2"],
+		handle: "dora-files-tests-2",
+		labels: ["dora-files-tests-2"],
+		now: 1_600,
+	});
+	check(
+		"widen still resolves the approval after the reply consumed the request",
+		afterReply.ok && afterReply.request.id === "req-human" && afterReply.source === "snapshot",
+	);
+	const expiredSnapshot = resolveApproval({
+		runIds: ["run-new", "run-2"],
+		handle: "req-human",
+		now: 9_000,
+	});
+	check(
+		"a snapshot past its request expiry is refused",
+		!expiredSnapshot.ok && /expired/.test(expiredSnapshot.message),
+	);
+
+	// Snapshot a reply's pending request before pi-subagents consumes it.
+	const replyChannel = join(
+		process.env.PI_SUBAGENTS_TEMP_ROOT,
+		"supervisor-channels",
+		"run-3-worker-0",
+	);
+	mkdirSync(join(replyChannel, "requests"), { recursive: true });
+	writeFileSync(
+		join(replyChannel, "requests", "req-reply.json"),
+		JSON.stringify({
+			type: "subagent.supervisor.request",
+			id: "req-reply",
+			runId: "run-3",
+			reason: "need_decision",
+			message: "may I touch the shared file?",
+			expectsReply: true,
+			expiresAt: 5_000,
+		}),
+	);
+	const snapReply = snapshotReplyApprovals({
+		crew: [{ name: "eve", runIds: ["run-3"] }],
+		now: 1_500,
+	});
+	check("snapshotReplyApprovals snapshots the live approval before the reply", snapReply === 1);
+	unlinkSync(join(replyChannel, "requests", "req-reply.json"));
+	const afterToolReply = resolveApproval({
+		runIds: ["run-3"],
+		handle: "eve",
+		labels: ["eve"],
+		now: 1_600,
+	});
+	check(
+		"a reply-snapshot approval resolves through the worker label",
+		afterToolReply.ok && afterToolReply.source === "snapshot",
+	);
+
+	// Ambiguous labels, progress-only channels, foreign snapshots and bare reply archives.
+	const ambigChannel = join(
+		process.env.PI_SUBAGENTS_TEMP_ROOT,
+		"supervisor-channels",
+		"run-4-worker-0",
+	);
+	mkdirSync(join(ambigChannel, "requests"), { recursive: true });
+	for (const id of ["req-a", "req-b"]) {
+		writeFileSync(
+			join(ambigChannel, "requests", `${id}.json`),
+			JSON.stringify({
+				type: "subagent.supervisor.request",
+				id,
+				runId: "run-4",
+				reason: "need_decision",
+				message: id,
+				expectsReply: true,
+				expiresAt: 5_000,
+			}),
+		);
+	}
+	const ambiguous = resolveApproval({
+		runIds: ["run-4"],
+		handle: "frank",
+		labels: ["frank"],
+		now: 1_500,
+	});
+	check(
+		"an ambiguous worker label refuses and names the requests",
+		!ambiguous.ok && ambiguous.message.includes("req-a") && ambiguous.message.includes("req-b"),
+	);
+	const progressOnlyChannel = join(
+		process.env.PI_SUBAGENTS_TEMP_ROOT,
+		"supervisor-channels",
+		"run-5-worker-0",
+	);
+	mkdirSync(join(progressOnlyChannel, "requests"), { recursive: true });
+	writeFileSync(
+		join(progressOnlyChannel, "requests", "req-progress-only.json"),
+		JSON.stringify({
+			type: "subagent.supervisor.request",
+			id: "req-progress-only",
+			runId: "run-5",
+			reason: "progress_update",
+			message: "still working",
+			expectsReply: false,
+		}),
+	);
+	const progressLabel = resolveApproval({
+		runIds: ["run-5"],
+		handle: "grace",
+		labels: ["grace"],
+		now: 1_500,
+	});
+	check(
+		"a progress-only request never approves a label",
+		!progressLabel.ok && /not a decision/.test(progressLabel.message),
+	);
+	writeFileSync(
+		approvalSnapshotPath("req-foreign"),
+		JSON.stringify({
+			version: 1,
+			capturedAt: 1_000,
+			request: {
+				id: "req-foreign",
+				runId: "other-run",
+				reason: "need_decision",
+				message: "foreign",
+				expectsReply: true,
+				expiresAt: 9_000,
+			},
+		}),
+	);
+	const foreign = resolveApproval({ runIds: ["run-2"], handle: "req-foreign", now: 1_500 });
+	check(
+		"a snapshot from a foreign run lineage is refused",
+		!foreign.ok && /belongs to run other-run/.test(foreign.message),
+	);
+	const archiveChannel = join(
+		process.env.PI_SUBAGENTS_TEMP_ROOT,
+		"supervisor-channels",
+		"run-6-worker-0",
+	);
+	mkdirSync(join(archiveChannel, "replies"), { recursive: true });
+	writeFileSync(
+		join(archiveChannel, "replies", "req-arch.json"),
+		JSON.stringify({
+			type: "subagent.supervisor.reply",
+			requestId: "req-arch",
+			createdAt: 1_000,
+			message: "yes",
+		}),
+	);
+	const archiveOnly = resolveApproval({ runIds: ["run-6"], handle: "req-arch", now: 1_500 });
+	check(
+		"a bare reply archive without validated evidence is refused by name",
+		!archiveOnly.ok && /already answered/.test(archiveOnly.message),
+	);
 
 	const mode = await import("./mode.ts");
 	const names = mode.FOREMAN_TOOLS as readonly string[];

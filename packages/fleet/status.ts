@@ -15,10 +15,11 @@ import {
 	readdirSync,
 	readFileSync,
 	readSync,
+	statSync,
 	unlinkSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import { basename, join, resolve } from "node:path";
 import { hookLog } from "@tinoy/pi-ext-lib";
 
 /**
@@ -823,6 +824,168 @@ export function newLiveRows(
 	return rows.filter(
 		(r) => typeof r.id === "string" && !ex.has(r.id) && !old.has(r.id) && isLiveRow(r),
 	);
+}
+
+function existingFile(path: string | null | undefined): string | null {
+	if (typeof path !== "string" || !path.trim()) return null;
+	try {
+		return statSync(path).isFile() ? path : null;
+	} catch {
+		return null;
+	}
+}
+
+/** The last non-empty assistant text in a run's own session transcript. */
+export function finalAssistantText(sessionFile: string | null | undefined): string | null {
+	if (!sessionFile) return null;
+	let raw: string;
+	try {
+		raw = readFileSync(sessionFile, "utf8");
+	} catch {
+		return null;
+	}
+	let last: string | null = null;
+	for (const line of raw.split("\n")) {
+		if (!line.trim()) continue;
+		let entry: { message?: Record<string, unknown> };
+		try {
+			entry = JSON.parse(line) as { message?: Record<string, unknown> };
+		} catch {
+			continue;
+		}
+		const m = entry?.message;
+		if (m?.role !== "assistant" || !Array.isArray(m.content)) continue;
+		const text = m.content
+			.map((part) =>
+				part && typeof part === "object" && (part as { type?: unknown }).type === "text"
+					? String((part as { text?: unknown }).text ?? "")
+					: "",
+			)
+			.join("")
+			.trim();
+		if (text) last = text;
+	}
+	return last;
+}
+
+/**
+ * Resolve a report path named in prose to an existing file. Relative paths resolve
+ * against `cwd`; directories and non-report paths are skipped, so a run log or an
+ * artifact directory is never reported as the worker's report.
+ */
+export function reportPathFromText(
+	text: string | null | undefined,
+	options: { cwd?: string | null; exclude?: (string | null | undefined)[] } = {},
+): string | null {
+	if (!text) return null;
+	const excluded = new Set(
+		(options.exclude ?? []).filter((p): p is string => typeof p === "string" && p.length > 0),
+	);
+	const cwd = options.cwd || process.cwd();
+	const candidates =
+		text.match(
+			/(?:~|\.{0,2}\/)?[A-Za-z0-9_@%+=:,./-]+\.(?:md|markdown|txt|json|html|pdf|csv)\b/gi,
+		) ?? [];
+	for (const raw of candidates) {
+		const clean = raw.replace(/[.,;:]+$/, "");
+		const expanded = clean.startsWith("~/") ? join(homedir(), clean.slice(2)) : clean;
+		const full = resolve(cwd, expanded);
+		if (excluded.has(full) || excluded.has(clean)) continue;
+		const file = existingFile(full);
+		if (file) return file;
+	}
+	return null;
+}
+
+/** Report artifact from a run's artifact directory, excluding the run's own log and
+ *  composed `_worker_output.md` file. */
+export function reportPathFromArtifactsDir(
+	dir: string | null | undefined,
+	exclude: (string | null | undefined)[] = [],
+): string | null {
+	if (!dir) return null;
+	const excluded = new Set(
+		exclude.filter((p): p is string => typeof p === "string" && p.length > 0),
+	);
+	let entries: string[];
+	try {
+		entries = readdirSync(dir);
+	} catch {
+		return null;
+	}
+	const files = entries
+		.filter((name) => !/_worker_output\.(?:md|txt|json)$/i.test(name))
+		.map((name) => join(dir, name))
+		.filter((p) => {
+			if (excluded.has(p)) return false;
+			if (!existingFile(p)) return false;
+			const base = basename(p).toLowerCase();
+			if (!/\.(?:md|markdown|txt|json|html|pdf|csv)$/i.test(base)) return false;
+			return true;
+		})
+		.sort((a, b) => {
+			const am = (() => {
+				try {
+					return statSync(a).mtimeMs;
+				} catch {
+					return 0;
+				}
+			})();
+			const bm = (() => {
+				try {
+					return statSync(b).mtimeMs;
+				} catch {
+					return 0;
+				}
+			})();
+			return bm - am;
+		});
+	return files[0] ?? null;
+}
+
+/**
+ * Resolve the best EXISTING report file for a worker from its recorded candidates:
+ * roster/ledger artifact, run artifacts directory, then a report path named in the
+ * final summary or the run's session transcript. Never returns a directory or the
+ * run's own output log.
+ */
+export function resolveReportPath(input: {
+	reportPath?: string | null;
+	ledgerArtifacts?: (string | null | undefined)[];
+	outputFile?: string | null;
+	artifactsDir?: string | null;
+	sessionFile?: string | null;
+	summary?: string | null;
+	cwd?: string | null;
+}): string | null {
+	const outputFile = input.outputFile ?? null;
+	const exclude = [outputFile, input.sessionFile, input.reportPath];
+	for (const candidate of [input.reportPath, ...(input.ledgerArtifacts ?? [])]) {
+		const file = existingFile(candidate);
+		if (file && file !== outputFile) return file;
+		const fromDir = reportPathFromArtifactsDir(candidate, exclude);
+		if (fromDir) return fromDir;
+	}
+	const fromArtifacts = reportPathFromArtifactsDir(input.artifactsDir, exclude);
+	if (fromArtifacts) return fromArtifacts;
+	const fromSummary = reportPathFromText(input.summary, { cwd: input.cwd, exclude });
+	if (fromSummary) return fromSummary;
+	const fromSession = reportPathFromText(finalAssistantText(input.sessionFile), {
+		cwd: input.cwd,
+		exclude,
+	});
+	if (fromSession) return fromSession;
+	if (outputFile) {
+		try {
+			return reportPathFromText(readFileSync(outputFile, "utf8"), {
+				cwd: input.cwd,
+				exclude,
+			});
+		} catch {
+			/* an unreadable run log yields no report path */
+		}
+	}
+	return null;
 }
 
 /**

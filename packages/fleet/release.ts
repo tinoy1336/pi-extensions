@@ -17,7 +17,7 @@
  * destroyed.
  */
 import { hookLog } from "@tinoy/pi-ext-lib";
-import { readClaim, reclaimClaim } from "@tinoy/pi-io-guard/claims.ts";
+import { readClaim, reclaimClaim, writeClaim } from "@tinoy/pi-io-guard/claims.ts";
 import { releaseWorkerLeases } from "./leases.ts";
 import type { Worker } from "./roster.ts";
 
@@ -47,4 +47,41 @@ export function withdrawClaim(ioRootPath: string, w: Worker): void {
 export function releaseClaim(ioRootPath: string, w: Worker): void {
 	w.state = "retired";
 	withdrawClaim(ioRootPath, w);
+}
+
+/**
+ * Release a run that reached a terminal state which may still be warm-resumed
+ * (completed, failed, stopped, not-resumable). The roster row stops counting the
+ * claim on the same rule (`holdsClaim`), leases are released, and the guard record
+ * is cleared to empty ownership at the next generation — a stale process pinned to
+ * the old generation is refused, while a later warm assign with an explicit `owns`
+ * declaration can publish the follow-up's claim without resurrecting a foreman
+ * reclaim (`reclaimedAt` is never written here).
+ */
+export function releaseSettledClaim(ioRootPath: string, w: Worker): void {
+	releaseWorkerLeases(w.name);
+	const cur = readClaim(ioRootPath, w.name);
+	if (!cur) return;
+	if (cur.reclaimedAt) return; // an explicit foreman reclaim is already withdrawn
+	if (cur.owns.length === 0 && cur.exclusive.length === 0) return;
+	try {
+		writeClaim(
+			ioRootPath,
+			{
+				worker: w.name,
+				sessionId: cur.sessionId,
+				scope: cur.scope,
+				owns: [],
+				exclusive: [],
+			},
+			cur.generation + 1,
+		);
+	} catch (error) {
+		// The roster row is still terminal; a guard write fault is reported rather
+		// than failing the completion path.
+		hookLog("fleet", "claim-release-failed", {
+			worker: w.name,
+			reason: error instanceof Error ? error.message : String(error),
+		});
+	}
 }

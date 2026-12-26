@@ -63,6 +63,7 @@ export interface PrefixFingerprint {
 export interface SheetWorker {
 	name: string;
 	scope: string;
+	originalScope?: string;
 	state: string;
 	asyncRunId: string | null;
 	runIds: string[];
@@ -277,6 +278,9 @@ export function parseSheet(raw: unknown): Sheet | null {
 		crew.push({
 			name,
 			scope: typeof w.scope === "string" ? w.scope : "",
+			...(typeof w.originalScope === "string" && w.originalScope
+				? { originalScope: w.originalScope }
+				: {}),
 			state: typeof w.state === "string" ? w.state : "unknown",
 			asyncRunId: str(w.asyncRunId),
 			runIds: strArray(w.runIds),

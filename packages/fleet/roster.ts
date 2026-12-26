@@ -43,6 +43,9 @@ export interface Worker {
 		| "not-resumable"
 		| "handed-off";
 	scope: string;
+	/** The scope the worker was hired under when a settled warm assign changes its
+	 *  scope; absent while current scope is still the original. */
+	originalScope?: string;
 	asyncRunId: string | null;
 	/** True when a resume succeeded but its NEW run id could not be reconciled:
 	 *  the stored id is then known-dead and steer/retire refuse instead of aiming
@@ -153,9 +156,15 @@ export function find(r: Roster, name: string): Worker | undefined {
  * spelling of "this record owns its paths".
  */
 export function holdsClaim(w: Worker): boolean {
+	// One rule for the whole fleet: a settled or retired run holds no write claim
+	// and no lease. `retiring` keeps its claim only while the clock-out handoff is
+	// still being written; every terminal state releases in both the roster and the
+	// guard (see release.ts).
 	return !(
 		w.state === "retired" ||
 		w.state === "completed" ||
+		w.state === "failed" ||
+		w.state === "stopped" ||
 		w.state === "not-resumable" ||
 		w.state === "handed-off"
 	);

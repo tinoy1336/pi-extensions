@@ -39,9 +39,16 @@ export interface Claim {
 	since: number;
 }
 
+/** A colliding claim plus the exact wanted token that collided with it, so a refusal
+ *  names the path the caller actually asked for rather than always want[0]. */
+export interface ClaimConflict extends Claim {
+	wanted: string;
+}
+
 /** The first existing claim that collides with `want`, or null. */
-export function claimConflict(existing: Claim[], want: string[]): Claim | null {
-	for (const w of want) for (const c of existing) if (globOverlap(w, c.path)) return c;
+export function claimConflict(existing: Claim[], want: string[]): ClaimConflict | null {
+	for (const w of want)
+		for (const c of existing) if (globOverlap(w, c.path)) return { ...c, wanted: w };
 	return null;
 }
 
@@ -313,6 +320,97 @@ export function providerBillingFailure(reason: string): boolean {
 	);
 }
 
+/**
+ * A bounded final summary for completion notices: keep whole sentences while they fit,
+ * fall back to a word boundary with an ellipsis, never cut mid-word or mid-sentence.
+ */
+export function boundedSummary(raw: string | null | undefined, limit = 480): string | null {
+	const text = (raw ?? "").replace(/\r\n/g, "\n").trim();
+	if (!text) return null;
+	if (text.length <= limit) return text;
+	const head = text.slice(0, limit);
+	let cut = -1;
+	for (const m of head.matchAll(/[.!?](?:["')\]]+)?(?=\s|$)/g)) {
+		cut = (m.index ?? 0) + m[0].length;
+	}
+	if (cut <= 0) {
+		const nl = head.lastIndexOf("\n");
+		const space = head.lastIndexOf(" ");
+		cut = Math.max(nl, space);
+	}
+	if (cut <= 0) cut = limit;
+	let out = head
+		.slice(0, cut)
+		.trimEnd()
+		.replace(/[,;:]$/, "");
+	if (!/[.!?]["')\]]?$/.test(out)) {
+		if (out.length >= limit) out = out.slice(0, Math.max(1, limit - 1)).trimEnd();
+		out = `${out}…`;
+	}
+	return out;
+}
+
+export interface CompletionNoticeInput {
+	name: string;
+	scope?: string;
+	outcome: "completed" | "failed" | "stopped";
+	reason?: string | null;
+	reportPath?: string | null;
+	summary?: string | null;
+	record?: string | null;
+	exitState?: string | null;
+	exitCode?: number | null;
+	processSignal?: string | null;
+}
+
+/** The exit/state phrase a completion notice carries prominently. */
+export function completionExitState(input: {
+	outcome: "completed" | "failed" | "stopped";
+	exitState?: string | null;
+	exitCode?: number | null;
+	processSignal?: string | null;
+}): string {
+	const bits: string[] = [];
+	const state = input.exitState?.trim() || input.outcome;
+	bits.push(`state: ${state}`);
+	if (typeof input.exitCode === "number" && Number.isFinite(input.exitCode))
+		bits.push(`exit code: ${input.exitCode}`);
+	if (typeof input.processSignal === "string" && input.processSignal.trim())
+		bits.push(`signal: ${input.processSignal.trim()}`);
+	return bits.join(", ");
+}
+
+/**
+ * One completion notice for success and failure alike: outcome and exit state first,
+ * the resolved report path prominent, and a bounded summary that keeps whole sentences.
+ */
+export function completionNotice(input: CompletionNoticeInput): string {
+	const exit = completionExitState(input);
+	const report = input.reportPath?.trim() || "(none recorded)";
+	const summary = boundedSummary(input.summary, 480);
+	const billing = input.reason ? providerBillingFailure(input.reason) : false;
+	if (billing && input.reason) {
+		return [
+			`Crew worker **${input.name}** ${input.outcome} from a provider/billing error — ${input.reason}.`,
+			`Outcome: ${exit}. Report: ${report}.${summary ? ` Summary: ${summary}` : ""}`,
+			`Its name, claim and working tree stay in place; once credits return, warm-resume it with \`fleet assign name:"${input.name}" scope:"${input.scope ?? ""}"\`.`,
+			`The run's record: ${input.record ?? "(not retained)"}.`,
+		].join(" ");
+	}
+	if (input.outcome === "completed") {
+		return [
+			`Crew worker **${input.name}** completed — ${exit}.`,
+			`Report: ${report}.${summary ? ` Summary: ${summary}` : ""}`,
+			...(input.record ? [`Run record: ${input.record}.`] : []),
+		].join(" ");
+	}
+	return [
+		`Crew worker **${input.name}** ${input.outcome} — ${input.reason ?? "no cause retained"}.`,
+		`Outcome: ${exit}. Report: ${report}.${summary ? ` Summary: ${summary}` : ""}`,
+		`Run \`fleet roster\` for the crew view; the run's record: ${input.record ?? "(not retained)"}.`,
+	].join(" ");
+}
+
 /** Completion notice text, naming the resume route for a provider/billing fault. */
 export function failureNotice(input: {
 	name: string;
@@ -320,10 +418,11 @@ export function failureNotice(input: {
 	outcome: "failed" | "stopped";
 	reason: string;
 	record: string | null;
+	reportPath?: string | null;
+	summary?: string | null;
+	exitState?: string | null;
+	exitCode?: number | null;
+	processSignal?: string | null;
 }): string {
-	const record = input.record ?? "(not retained)";
-	if (providerBillingFailure(input.reason)) {
-		return `Crew worker **${input.name}** ${input.outcome} from a provider/billing error — ${input.reason}. Its name, claim and working tree stay in place; once credits return, warm-resume it with \`fleet assign name:"${input.name}" scope:"${input.scope}"\`. The run's record: ${record}.`;
-	}
-	return `Crew worker **${input.name}** ${input.outcome} — ${input.reason}. Run \`fleet roster\` for the crew view; the run's record: ${record}.`;
+	return completionNotice(input);
 }
