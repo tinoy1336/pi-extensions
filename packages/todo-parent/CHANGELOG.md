@@ -1,3 +1,9 @@
+## [0.4.0](https://github.com/tinoy1336/pi-extensions/compare/todo-parent-v0.3.1...todo-parent-v0.4.0) (2026-12-26)
+
+### Features
+
+* **fleet:** carry board and ledger state across adoption ([ea87fc5](https://github.com/tinoy1336/pi-extensions/commit/ea87fc5ef8eff6123a2e5ceb2358707b414c5409))
+
 ## [0.3.1](https://github.com/tinoy1336/pi-extensions/compare/todo-parent-v0.3.0...todo-parent-v0.3.1) (2026-10-18)
 
 ### Bug Fixes
