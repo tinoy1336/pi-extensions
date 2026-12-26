@@ -8,8 +8,8 @@
 # @tinoy/pi-fleet
 
 The fleet tool: long-lived worker sessions driven by one coordinating session — the
-roster, the board, hiring and retirement, steering, and the foreman discipline
-section.
+roster, the board, hiring and retirement, steering, bounded project search, batched
+fleet actions and the foreman discipline section.
 
 ```bash
 pi install npm:@tinoy/pi-fleet
@@ -27,13 +27,39 @@ the transports. `@juicesharp/rpiv-todo` supplies the board, whose reducer the fl
 applies rather than reimplementing; it is an OPTIONAL peer, reached through a guarded
 dynamic import, so the package loads without it and says so by name.
 
-The `fleet` tool is registered in every session and removes itself unless foreman mode
-is on, which a launcher signals with `PI_FOREMAN=1`. Without it the package is inert:
-nothing is launched and no store file is written.
+The `fleet` and `fleet_search` tools are registered together in every session and remove
+themselves unless foreman mode is on, which a launcher signals with `PI_FOREMAN=1`.
+Without it the package is inert: nothing is launched and no store file is written.
 
 ## Registers
 
-`fleet`.
+`fleet`, `fleet_search`.
+
+**Foreman read guidance.** context-mode denies a full-file `read` over its byte cap with
+a `ctx_execute` hint, and the foreman set has no `ctx_*` tools. Blocked calls skip
+`tool_result`, so fleet rewrites the finalized `toolResult` error message in
+`message_end` to point at `read` with `offset`/`limit`; the rewrite is foreman-gated,
+fail-open, and replaces a message before its first request so no cached prefix re-bills.
+
+**Bounded search.** `fleet_search` is a synchronous registration beside `fleet`: a
+literal substring search confined to the project root, with no shell, child process or
+network. It defaults to 40 and caps at 100 matches, clips lines at 240 characters, stops
+at a 32 KB result budget, 2000 scanned files and 1 MiB per file, and reports counts,
+truncation and an explicit no-matches result. It refuses absolute paths, `..` escapes,
+symlinks, home itself and XDG/agent/cache/session roots; it skips `.git`,
+`node_modules`, `.probe-prefix`, caches, agent/config/SSH directories, `sessions`,
+`transcripts`, credential files and binary files. Literal matching only; regex is
+deferred until a linear-time matcher is available.
+
+**Batched fleet actions and sequential ordering.** `fleet` is registered with
+`executionMode: "sequential"`, and its `batch` action runs 1–8 `ops` in order, stopping on
+the first failure. The reply reports `applied`, `failedAt` and `skipped` with no rollback
+claim for already-applied side effects. `batch` excludes `batch`, `handoff` and `adopt`,
+and counts as one top-level action; a pure refusal releases the one-action-per-turn
+stamp while successes and partial failures keep it. A fleet call followed by another
+tool such as `subagent_reply` runs sequentially, which orders widen before the reply but
+does not make the pair conditionally atomic: a refused widen does not cancel a sibling
+reply emitted in the same assistant message.
 
 ## The board and the claims
 

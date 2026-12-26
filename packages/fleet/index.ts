@@ -31,6 +31,7 @@ import * as adopt from "./adopt.ts";
 import * as board from "./board.ts";
 import { workerBrief } from "./brief.ts";
 import { broadClaimWarnings, moveClaimPaths, narrowOwns, removeClaimPaths } from "./claim-ops.ts";
+import { rewriteContextModeReadDenial } from "./foreman-hints.ts";
 import * as items from "./items.ts";
 import { classify, rpc, spawnParams } from "./launch.ts";
 import * as leases from "./leases.ts";
@@ -56,6 +57,14 @@ import {
 import { releaseClaim, releaseSettledClaim } from "./release.ts";
 import * as retire from "./retire.ts";
 import * as roster from "./roster.ts";
+import {
+	DEFAULT_LIMIT,
+	FLEET_SEARCH_TOOL,
+	MAX_CONTEXT_LINES,
+	MAX_QUERY_CHARS,
+	MAX_RESULTS,
+	searchFiles,
+} from "./search.ts";
 import { FOREMAN_SECTION } from "./section.ts";
 import {
 	adoptionCandidates,
@@ -105,6 +114,8 @@ function clockOutMessage(contextK: number | null): string {
 }
 
 interface Ctx {
+	/** Working directory for this tool execution; present on pi's tool context. */
+	cwd?: string;
 	sessionManager?: {
 		getSessionId?: () => string;
 		/** The session FILE path — the identity pi-subagents stamps on a run and
@@ -128,7 +139,12 @@ function json(o: unknown): string {
 	return JSON.stringify(o, null, 2);
 }
 
-function ok(text: string, details: unknown = {}) {
+type FleetToolResult = {
+	content: Array<{ type: "text"; text: string }>;
+	details: unknown;
+};
+
+function ok(text: string, details: unknown = {}): FleetToolResult {
 	return { content: [{ type: "text" as const, text }], details };
 }
 
@@ -264,8 +280,9 @@ export default function (pi: ExtensionAPI): void {
 
 	/** The complete action vocabulary. ONE list, read by both the tool's schema and
 	 *  the early guard, so an action cannot be accepted by one and rejected by the
-	 *  other. */
-	const ACTIONS = [
+	 *  other. `batch` is the sequential compound action; its `ops` may carry every
+	 *  action except itself, `handoff` and `adopt`. */
+	const BATCHABLE_ACTIONS = [
 		"roster",
 		"status",
 		"rows",
@@ -282,9 +299,37 @@ export default function (pi: ExtensionAPI): void {
 		"retire",
 		"review",
 		"items",
-		"handoff",
-		"adopt",
 	] as const;
+	const ACTIONS = [...BATCHABLE_ACTIONS, "handoff", "adopt", "batch"] as const;
+	const MAX_BATCH_OPS = 8;
+	const BATCH_OP_FIELDS = new Set([
+		"action",
+		"name",
+		"scope",
+		"task",
+		"artifacts",
+		"owns",
+		"exclusive",
+		"reason",
+		"requestId",
+		"message",
+		"delivery",
+		"target",
+		"from",
+		"to",
+		"token",
+		"ttlSeconds",
+		"op",
+		"detail",
+		"closeRows",
+		"direct",
+		"itemText",
+		"item",
+		"state",
+		"artifact",
+		"provenance",
+		"timeoutMs",
+	]);
 
 	/**
 	 * The set activation actually applied (already filtered to what this process has
@@ -340,6 +385,48 @@ export default function (pi: ExtensionAPI): void {
 	});
 
 	/**
+	 * context-mode blocks a full read of a large project file with a tool_call
+	 * denial naming ctx_execute, which the foreman set does not contain. Blocked
+	 * calls skip tool_result, but the finalized error toolResult message still
+	 * passes through message_end: replace that text before it is persisted or sent.
+	 * Replacing a never-billed message at this seam changes no cached prefix.
+	 */
+	pi.on("message_end", (event: unknown, ctx: Ctx) => {
+		try {
+			const ev = event as {
+				message?: {
+					role?: unknown;
+					toolName?: unknown;
+					isError?: unknown;
+					content?: unknown;
+				};
+			};
+			const message = ev?.message;
+			if (
+				message?.role !== "toolResult" ||
+				message.toolName !== "read" ||
+				message.isError !== true ||
+				!Array.isArray(message.content)
+			) {
+				return undefined;
+			}
+			if (!mode.isOn(sid(ctx))) return undefined;
+			let changed = false;
+			const content = (message.content as Array<Record<string, unknown>>).map((block) => {
+				if (block?.type !== "text" || typeof block.text !== "string") return block;
+				const rewritten = rewriteContextModeReadDenial(block.text);
+				if (rewritten === null) return block;
+				changed = true;
+				return { ...block, text: rewritten };
+			});
+			if (!changed) return undefined;
+			return { message: { ...message, content } } as never;
+		} catch {
+			return undefined;
+		}
+	});
+
+	/**
 	 * And the harness's own view is pulled back into line whenever it has drifted, so the
 	 * registry cannot keep re-growing the set behind the filter above.
 	 */
@@ -383,7 +470,12 @@ export default function (pi: ExtensionAPI): void {
 	});
 
 	const refuse = (action: string, message: string) =>
-		ok(json({ ok: false, action, refused: true, message }), { ok: false, action, message });
+		ok(json({ ok: false, action, refused: true, message }), {
+			ok: false,
+			action,
+			refused: true,
+			message,
+		});
 
 	async function statusRows(): Promise<RunRow[]> {
 		const r = await rpc(pi, "status", {});
@@ -413,27 +505,147 @@ export default function (pi: ExtensionAPI): void {
 		return lastRows.find((r) => r.id === w.asyncRunId);
 	}
 
-	async function doAction(action: string, args: Record<string, unknown>, ctx: Ctx) {
+	function batchOpSummary(op: Record<string, unknown>, index: number): Record<string, unknown> {
+		return {
+			index,
+			action: typeof op.action === "string" ? op.action : "(invalid)",
+			...(typeof op.name === "string" ? { name: op.name } : {}),
+		};
+	}
+
+	function batchResultMessage(result: unknown): string {
+		const details = (result as { details?: { message?: unknown } })?.details;
+		if (typeof details?.message === "string") return details.message;
+		try {
+			const content = (result as { content?: Array<{ text?: string }> })?.content;
+			const text = content?.[0]?.text;
+			if (typeof text === "string") {
+				const parsed = JSON.parse(text) as { message?: unknown };
+				if (typeof parsed.message === "string") return parsed.message;
+			}
+		} catch {
+			/* fall through to a generic refusal message */
+		}
+		return "op refused";
+	}
+
+	async function runBatch(args: Record<string, unknown>, ctx: Ctx): Promise<FleetToolResult> {
+		const rawOps = args.ops;
+		if (!Array.isArray(rawOps)) {
+			return refuse("batch", "batch needs ops:[...] — an array of 1 to 8 fleet action objects.");
+		}
+		if (rawOps.length === 0) return refuse("batch", "batch needs at least one op.");
+		if (rawOps.length > MAX_BATCH_OPS) {
+			return refuse("batch", `batch accepts at most ${MAX_BATCH_OPS} ops; got ${rawOps.length}.`);
+		}
+		const ops: Array<Record<string, unknown>> = [];
+		for (let i = 0; i < rawOps.length; i++) {
+			const raw = rawOps[i];
+			if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+				return refuse("batch", `batch ops[${i}] must be an action object.`);
+			}
+			const op = raw as Record<string, unknown>;
+			if (typeof op.action !== "string" || op.action.length === 0) {
+				return refuse("batch", `batch ops[${i}] needs a string action.`);
+			}
+			if (!(BATCHABLE_ACTIONS as readonly string[]).includes(op.action)) {
+				return refuse(
+					"batch",
+					`batch ops[${i}] action '${op.action}' is not batchable; allowed actions: ${BATCHABLE_ACTIONS.join(", ")}. batch, handoff and adopt are excluded.`,
+				);
+			}
+			for (const key of Object.keys(op)) {
+				if (!BATCH_OP_FIELDS.has(key)) {
+					return refuse("batch", `batch ops[${i}] has unsupported field '${key}'.`);
+				}
+			}
+			if (Object.hasOwn(op, "ops")) {
+				return refuse("batch", `batch ops[${i}] cannot nest ops.`);
+			}
+			ops.push(op);
+		}
+
+		const applied: Array<Record<string, unknown>> = [];
+		for (let i = 0; i < ops.length; i++) {
+			const op = ops[i] as Record<string, unknown>;
+			let result: unknown;
+			try {
+				result = await doAction(String(op.action), op, ctx, true);
+			} catch (e) {
+				result = ok(
+					json({ ok: false, action: op.action, message: `batch op threw: ${String(e)}` }),
+					{ ok: false, action: op.action },
+				);
+			}
+			const details = (result as { details?: { ok?: unknown } })?.details;
+			if (details?.ok !== true) {
+				const failedAt = {
+					...batchOpSummary(op, i),
+					message: batchResultMessage(result),
+				};
+				const skipped = ops.slice(i + 1).map((o, j) => batchOpSummary(o, i + 1 + j));
+				const failed = {
+					ok: false,
+					action: "batch",
+					applied,
+					failedAt,
+					skipped,
+					notice: "earlier ops remain applied; no rollback is attempted",
+				};
+				return ok(json(failed), {
+					ok: false,
+					action: "batch",
+					applied,
+					failedAt: i,
+					skipped,
+				});
+			}
+			applied.push(batchOpSummary(op, i));
+		}
+		return ok(json({ ok: true, action: "batch", applied, skipped: [] }), {
+			ok: true,
+			action: "batch",
+			applied,
+		});
+	}
+
+	async function doAction(
+		action: string,
+		args: Record<string, unknown>,
+		ctx: Ctx,
+		nested = false,
+	): Promise<FleetToolResult> {
 		const session = sid(ctx);
-		if (!mode.isOn(session)) {
-			return refuse(
-				action,
-				"fleet is inactive — not a foreman session. Use subagent, or start a foreman with the pi-foreman launcher.",
-			);
+		if (!nested) {
+			if (!mode.isOn(session)) {
+				return refuse(
+					action,
+					"fleet is inactive — not a foreman session. Use subagent, or start a foreman with the pi-foreman launcher.",
+				);
+			}
+			// Named before any worker resolution: an unknown action would otherwise be
+			// answered by whichever guard happens to run first, and "nonsense needs name"
+			// tells the caller nothing true about what went wrong.
+			if (!(ACTIONS as readonly string[]).includes(action)) {
+				return refuse(action, `unknown action '${action}'. Known actions: ${ACTIONS.join(", ")}.`);
+			}
+			if (lastActedTurn === turnId) {
+				return refuse(
+					action,
+					`one fleet action per turn; ${action} is already in flight this turn (turn ${turnId}).`,
+				);
+			}
+			const previousTurn = lastActedTurn;
+			lastActedTurn = turnId;
+			const result: FleetToolResult =
+				action === "batch" ? await runBatch(args, ctx) : await doAction(action, args, ctx, true);
+			// A pure refusal did nothing, so it must not consume the turn; successes and
+			// partial failures keep the stamp.
+			if ((result as { details?: { refused?: unknown } })?.details?.refused === true) {
+				lastActedTurn = previousTurn;
+			}
+			return result;
 		}
-		// Named before any worker resolution: an unknown action would otherwise be
-		// answered by whichever guard happens to run first, and "nonsense needs name"
-		// tells the caller nothing true about what went wrong.
-		if (!(ACTIONS as readonly string[]).includes(action)) {
-			return refuse(action, `unknown action '${action}'. Known actions: ${ACTIONS.join(", ")}.`);
-		}
-		if (lastActedTurn === turnId) {
-			return refuse(
-				action,
-				`one fleet action per turn; ${action} is already in flight this turn (turn ${turnId}).`,
-			);
-		}
-		lastActedTurn = turnId;
 
 		const r = roster.load(session);
 		const name = typeof args.name === "string" ? args.name : undefined;
@@ -2890,18 +3102,71 @@ export default function (pi: ExtensionAPI): void {
 		return refuse(action, `unknown action '${action}'.`);
 	}
 
+	const BATCH_OP_SCHEMA = Type.Object(
+		{
+			action: Type.Union(BATCHABLE_ACTIONS.map((a) => Type.Literal(a))),
+			name: Type.Optional(Type.String()),
+			scope: Type.Optional(Type.String()),
+			task: Type.Optional(Type.Array(Type.String())),
+			artifacts: Type.Optional(Type.Array(Type.String())),
+			owns: Type.Optional(Type.Array(Type.String())),
+			exclusive: Type.Optional(Type.Array(Type.String())),
+			reason: Type.Optional(Type.String()),
+			requestId: Type.Optional(Type.String()),
+			message: Type.Optional(Type.String()),
+			delivery: Type.Optional(
+				Type.Union(["auto", "steer", "follow_up"].map((d) => Type.Literal(d))),
+			),
+			target: Type.Optional(Type.String()),
+			from: Type.Optional(Type.String()),
+			to: Type.Optional(Type.String()),
+			token: Type.Optional(Type.String()),
+			ttlSeconds: Type.Optional(Type.Number()),
+			op: Type.Optional(
+				Type.Union(
+					[
+						"add",
+						"update",
+						"list",
+						"set",
+						"narrow",
+						"release",
+						"reassign",
+						"acquire",
+						"renew",
+						"status",
+					].map((o) => Type.Literal(o)),
+				),
+			),
+			detail: Type.Optional(Type.Union(["summary", "full"].map((d) => Type.Literal(d)))),
+			closeRows: Type.Optional(Type.Boolean()),
+			direct: Type.Optional(Type.Boolean()),
+			itemText: Type.Optional(Type.String()),
+			item: Type.Optional(Type.String()),
+			state: Type.Optional(
+				Type.Union(["queued", "live", "done", "failed"].map((s) => Type.Literal(s))),
+			),
+			artifact: Type.Optional(Type.String()),
+			provenance: Type.Optional(Type.String()),
+			timeoutMs: Type.Optional(Type.Integer({ minimum: 600_000, maximum: 86_400_000 })),
+		},
+		{ additionalProperties: false },
+	);
+
 	pi.registerTool({
 		name: "fleet",
 		label: "Fleet",
+		executionMode: "sequential",
 		description:
-			"Manage the named crew (foreman mode only). Replaces `subagent`: hire/assign/widen/claims/reassign/lease/status/rows/steer/interrupt/stop/cancel-steer/retire/review/roster by WORKER NAME — the tool owns name→run-id, measures idle time, decides warm reuse itself, and enforces one-writer and non-author review rules. hire REQUIRES a name and the CALLING MODEL supplies it: there is no default name pool, and a name is a person's first name (alice, bob), never a label for the work. A terminal name (retired, handed-off, not-resumable) can be reused by a fresh hire, which revives that name: claims reset and the old record moves to superseded; assign/steer refuse a retired worker and point at that revive path. A settled warm assign may update scope but must declare its new owns. claims set|narrow|release edits a live claim; reassign moves owned paths between two workers; lease acquire|renew|release|status manages bounded exclusive tokens alongside lifetime exclusive claims. A settled run holds no claim or lease. status gives one compact worker record and rows gives a one-line board summary. interrupt pauses a run, stop settles it directly through pi-subagents without a queued steer, and retire supports direct:true and closeRows:true. One action per assistant turn.",
+			"Manage the named crew (foreman mode only). Replaces `subagent`: hire/assign/widen/claims/reassign/lease/status/rows/steer/interrupt/stop/cancel-steer/retire/review/roster/batch by WORKER NAME — the tool owns name→run-id, measures idle time, decides warm reuse itself, and enforces one-writer and non-author review rules. hire REQUIRES a name and the CALLING MODEL supplies it: there is no default name pool, and a name is a person's first name (alice, bob), never a label for the work. A terminal name (retired, handed-off, not-resumable) can be reused by a fresh hire, which revives that name: claims reset and the old record moves to superseded; assign/steer refuse a retired worker and point at that revive path. A settled warm assign may update scope but must declare its new owns. claims set|narrow|release edits a live claim; reassign moves owned paths between two workers; lease acquire|renew|release|status manages bounded exclusive tokens alongside lifetime exclusive claims. A settled run holds no claim or lease. status gives one compact worker record and rows gives a one-line board summary. interrupt pauses a run, stop settles it directly through pi-subagents without a queued steer, and retire supports direct:true and closeRows:true. batch runs ops:[...] (1–8 fleet actions excluding batch/handoff/adopt) sequentially, stops on the first failure and reports applied, failedAt and skipped with no rollback; a batch counts as one action. One top-level fleet action per assistant turn; fleet calls execute sequentially so widen before subagent_reply is ordered, but a refused widen does not cancel a sibling reply — do not emit both in one assistant message if the reply depends on the approval.",
 		promptSnippet:
-			"Manage the named crew: hire, assign, widen, claims, reassign, lease, status, rows, steer, interrupt, stop, cancel-steer, retire, review, roster, items, handoff, adopt (foreman mode).",
+			"Manage the named crew: hire, assign, widen, claims, reassign, lease, status, rows, steer, interrupt, stop, cancel-steer, retire, review, roster, items, handoff, adopt, batch (foreman mode).",
 		promptGuidelines: [
 			"Use fleet for every crew action; fleet reviews never spawn a fresh worker and fleet decides warm reuse itself.",
 			"A crew crosses sessions only through fleet handoff (publish) then fleet adopt (take over) — adopt refuses while the predecessor session is alive.",
 			"A worker's claim grows only through widen, naming its own supervisor request by exact id, reply handle or printed label: an approval with no request behind it does not exist, and validated evidence is retained before a reply consumes the request. Narrow or release paths with claims, reassign paths to another worker, and keep long-lived exclusivity separate from short build/restart/screen-input leases.",
 			"Use status name:<worker> for routine supervision instead of the full roster; retire with closeRows:true only when open rows are deliberately closed with an audit line, or direct:true when a wedged run must be stopped without a queued steer.",
+			"Use batch for ordered fleet-owned sequences (for example widen then steer): ops run sequentially and stop on first failure, reporting applied/failedAt/skipped with no rollback; handoff and adopt stay single actions.",
 		],
 		// ONE flat object serves every action, so it declares no `required` name: a
 		// required field here would also reject the five legitimate name-less calls —
@@ -3081,6 +3346,14 @@ export default function (pi: ExtensionAPI): void {
 						maximum: 86_400_000,
 					}),
 				),
+				ops: Type.Optional(
+					Type.Array(BATCH_OP_SCHEMA, {
+						minItems: 1,
+						maxItems: MAX_BATCH_OPS,
+						description:
+							"batch — ordered fleet action objects (1–8). Excludes batch, handoff and adopt. Ops run sequentially and stop on first failure; earlier applied ops are not rolled back.",
+					}),
+				),
 			},
 			{ additionalProperties: false },
 		),
@@ -3126,6 +3399,112 @@ export default function (pi: ExtensionAPI): void {
 					json({ ok: false, action: params.action, message: `fleet internal error: ${String(e)}` }),
 					{ ok: false },
 				);
+			}
+		},
+	} as never);
+
+	// Synchronously registered with `fleet`: activation sees both tools before the
+	// first provider request, so the frozen foreman set never moves mid-session.
+	pi.registerTool({
+		name: FLEET_SEARCH_TOOL,
+		label: "Fleet search",
+		description: `Bounded literal search across project files (foreman mode only). Searches at most ${MAX_RESULTS} matches (default ${DEFAULT_LIMIT}, hard ceiling ${MAX_RESULTS}), clips long lines, skips binary and credential files, and never follows symlinks. The path is relative to the project root and cannot escape it; home, XDG, agent state, cache and session roots are refused, and .git/node_modules/cache/agent/session directories are skipped. Literal substring only (no regex), no shell or network.`,
+		promptSnippet:
+			"Search project files for a literal string with bounded results and a fixed safety skip list (foreman mode).",
+		promptGuidelines: [
+			"Use fleet_search for project inspection; it never enters home, agent state, caches or session transcripts, and refuses symlinks and credential/binary files.",
+		],
+		parameters: Type.Object(
+			{
+				query: Type.String({
+					minLength: 1,
+					maxLength: MAX_QUERY_CHARS,
+					description: "Literal substring to search for (no regex).",
+				}),
+				path: Type.Optional(
+					Type.String({
+						description:
+							"Relative path inside the project root (default '.'). Absolute paths, '..' escapes and symlinks are refused.",
+					}),
+				),
+				ignoreCase: Type.Optional(
+					Type.Boolean({ description: "Case-insensitive literal search (default false)." }),
+				),
+				context: Type.Optional(
+					Type.Integer({
+						minimum: 0,
+						maximum: MAX_CONTEXT_LINES,
+						description: `Lines of context before/after each match (default 0, max ${MAX_CONTEXT_LINES}).`,
+					}),
+				),
+				limit: Type.Optional(
+					Type.Integer({
+						minimum: 1,
+						maximum: MAX_RESULTS,
+						description: `Maximum matches to return (default ${DEFAULT_LIMIT}, hard ceiling ${MAX_RESULTS}).`,
+					}),
+				),
+			},
+			{ additionalProperties: false },
+		),
+		renderCall(args: Record<string, unknown>, theme: Parameters<typeof safeToolHeader>[0]) {
+			return safeToolHeader(theme, FLEET_SEARCH_TOOL, () => {
+				const query = argText(args, "query");
+				const path = argText(args, "path");
+				const parts: HeaderPart[] = [["accent", ` ${FLEET_SEARCH_TOOL}`]];
+				if (query) parts.push(["muted", " — "], ["dim", clip(query)]);
+				if (path) parts.push(["muted", " in "], ["dim", clip(path)]);
+				return parts;
+			});
+		},
+		async execute(
+			_id: string,
+			params: Record<string, unknown>,
+			signal: unknown,
+			_onUpdate: unknown,
+			ctx: Ctx,
+		) {
+			try {
+				const root = ctx?.cwd ?? process.cwd();
+				const result = await searchFiles(
+					root,
+					{
+						query: params.query,
+						path: params.path,
+						ignoreCase: params.ignoreCase,
+						context: params.context,
+						limit: params.limit,
+					},
+					process.env,
+					signal as AbortSignal | undefined,
+				);
+				if (!result.ok) {
+					return ok(`fleet_search refused: ${result.message ?? "search failed"}`, {
+						ok: false,
+						refused: true,
+						message: result.message,
+					});
+				}
+				const lines = result.matches.map(
+					(m) => `${m.path}:${m.line}${m.context ? "-" : ":"} ${m.text}`,
+				);
+				const matchCount = result.matches.filter((m) => !m.context).length;
+				const header = `fleet_search ${JSON.stringify(params.query)}: ${matchCount} matches in ${result.filesScanned} files scanned, ${result.filesSkipped} files skipped, ${result.dirsSkipped} dirs skipped, ${result.bytesScanned} bytes scanned${result.truncated ? `, truncated (${result.truncationReason})` : ""}`;
+				return ok(
+					`${header}\n${lines.length ? lines.join("\n") : "(no matches)"}${result.truncated ? `\n[truncated: ${result.truncationReason}]` : ""}`,
+					{
+						ok: true,
+						matches: matchCount,
+						filesScanned: result.filesScanned,
+						filesSkipped: result.filesSkipped,
+						dirsSkipped: result.dirsSkipped,
+						bytesScanned: result.bytesScanned,
+						truncated: result.truncated,
+						truncationReason: result.truncationReason,
+					},
+				);
+			} catch (e) {
+				return ok(`fleet_search failed: ${String(e)}`, { ok: false, message: String(e) });
 			}
 		},
 	} as never);
@@ -3214,7 +3593,9 @@ export default function (pi: ExtensionAPI): void {
 			// Registered-but-inactive: our own tool is removed from the active
 			// set unless foreman mode is ON for THIS session. Nothing else in
 			// the set is touched.
-			const active = toolSet.getActiveTools().filter((n) => n !== "fleet");
+			const active = toolSet
+				.getActiveTools()
+				.filter((n) => !(mode.FLEET_OWNED_TOOLS as readonly string[]).includes(n));
 			if (active.length !== toolSet.getActiveTools().length) toolSet.setActiveTools(active);
 		}
 	});

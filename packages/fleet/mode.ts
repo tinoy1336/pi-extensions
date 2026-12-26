@@ -16,6 +16,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
+import { FLEET_SEARCH_TOOL } from "./search.ts";
 
 export const MODE_DIR = join(process.env.HOME ?? "/root", ".local/pi/foreman/roster");
 
@@ -35,8 +36,12 @@ export const MODE_DIR = join(process.env.HOME ?? "/root", ".local/pi/foreman/ros
  * worker questions and answer them; the older `subagent_supervisor` name stays in
  * the list so a pi-subagents release that still registers it keeps its status.
  */
+/** Fleet-owned tool names, registered together in every session and removed
+ *  together from a non-foreman session or on deactivate. */
+export const FLEET_OWNED_TOOLS = ["fleet", FLEET_SEARCH_TOOL] as const;
+
 export const FOREMAN_TOOLS: readonly string[] = [
-	"fleet",
+	...FLEET_OWNED_TOOLS,
 	"read",
 	"image_read",
 	"todo",
@@ -163,7 +168,9 @@ export function deactivate(api: ToolSetApi, sessionId: string): void {
 		return;
 	}
 	const known = registered(api, [...saved, ...api.getActiveTools()]);
-	const base = saved.filter((n) => n !== "fleet" && known.has(n));
+	const base = saved.filter(
+		(n) => !(FLEET_OWNED_TOOLS as readonly string[]).includes(n) && known.has(n),
+	);
 	api.setActiveTools([...new Set([...base, "subagent"])].filter((n) => known.has(n)));
 	write(sessionId, false);
 }

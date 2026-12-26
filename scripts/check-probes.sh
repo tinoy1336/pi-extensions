@@ -78,6 +78,9 @@ PROBES=(
 	packages/ext-lib/src/system-prompt.probe.ts
 	packages/ext-lib/src/tool-header.probe.ts
 	packages/fleet/adopt.probe.ts
+	packages/fleet/foreman-hints.probe.ts
+	packages/fleet/index.probe.ts
+	packages/fleet/search.probe.ts
 	packages/fleet/supervisor.probe.ts
 	packages/fleet/tool-args.probe.ts
 	packages/fleet/controls.probe.ts

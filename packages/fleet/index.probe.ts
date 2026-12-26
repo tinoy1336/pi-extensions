@@ -58,15 +58,16 @@ try {
 	const hooks = new Map<string, Array<(event: unknown, ctx?: unknown) => unknown>>();
 	const bus = new Map<string, Array<(payload: unknown) => void>>();
 	interface ToolDef {
+		executionMode?: string;
 		execute: (
 			id: string,
 			params: Record<string, unknown>,
 			signal: unknown,
 			onUpdate: unknown,
 			ctx: unknown,
-		) => Promise<{ content: Array<{ text: string }> }>;
+		) => Promise<{ content: Array<{ text: string }>; details?: Record<string, unknown> }>;
 	}
-	let tool: ToolDef | null = null;
+	const tools = new Map<string, ToolDef>();
 	let activeTools = ["fleet", "subagent"];
 	const ctx = {
 		sessionManager: {
@@ -115,7 +116,8 @@ try {
 			hooks.set(event, [...(hooks.get(event) ?? []), cb]);
 		},
 		registerTool(def: unknown) {
-			tool = def as ToolDef;
+			const d = def as ToolDef & { name: string };
+			tools.set(d.name, d);
 		},
 		registerCommand() {
 			/* the escape hatch is not exercised here */
@@ -149,7 +151,7 @@ try {
 		setActiveTools: (next: string[]) => {
 			activeTools = next;
 		},
-		getAllTools: () => [{ name: "fleet" }, { name: "read" }, { name: "write" }],
+		getAllTools: () => [...tools.keys()].map((name) => ({ name })),
 		sendMessage: (message: { customType?: string; content?: string; details?: unknown }) => {
 			messages.push(message);
 		},
@@ -158,6 +160,7 @@ try {
 	const mod = await import("./index.ts");
 	mod.default(pi as never);
 	for (const h of hooks.get("session_start") ?? []) h({}, ctx);
+	const tool = tools.get("fleet");
 	if (!tool) throw new Error("fleet did not register its tool");
 	const registeredTool = tool as unknown as ToolDef;
 
@@ -468,6 +471,139 @@ try {
 		"revived worker has fresh ownership",
 		Array.isArray(eveRoster?.owns) &&
 			(eveRoster.owns as string[]).includes(join(scratch, "revived.ts")),
+	);
+
+	// ── batch and one-action guard ──────────────────────────────────────────
+	console.log("batch and one-action guard");
+	const fleetDef = tools.get("fleet");
+	check("fleet tool declares sequential execution", fleetDef?.executionMode === "sequential");
+	const fleetRaw = async (params: Record<string, unknown>): Promise<Record<string, unknown>> => {
+		const res = await registeredTool.execute(`raw-${++callSeq}`, params, null, null, ctx);
+		return JSON.parse(res.content[0].text) as Record<string, unknown>;
+	};
+	const batched = await fleet({
+		action: "batch",
+		ops: [
+			{
+				action: "items",
+				op: "add",
+				itemText: "batch one",
+				scope: "batch-scope",
+				owns: [join(scratch, "batch1.ts")],
+				exclusive: ["none"],
+			},
+			{
+				action: "items",
+				op: "add",
+				itemText: "batch two",
+				scope: "batch-scope",
+				owns: [join(scratch, "batch2.ts")],
+				exclusive: ["none"],
+			},
+		],
+	});
+	check(
+		"batch applies sequential valid ops",
+		batched.ok === true && Array.isArray(batched.applied) && batched.applied.length === 2,
+		JSON.stringify(batched),
+	);
+	const partial = await fleet({
+		action: "batch",
+		ops: [
+			{
+				action: "items",
+				op: "add",
+				itemText: "batch three",
+				scope: "batch-scope",
+				owns: [join(scratch, "batch3.ts")],
+				exclusive: ["none"],
+			},
+			{ action: "items", op: "add", itemText: "missing scope" },
+			{
+				action: "items",
+				op: "add",
+				itemText: "batch four",
+				scope: "batch-scope",
+				owns: [join(scratch, "batch4.ts")],
+				exclusive: ["none"],
+			},
+		],
+	});
+	const failedAt = partial.failedAt as { index?: number } | undefined;
+	check(
+		"batch stops on first failure and reports applied/failedAt/skipped without rollback claim",
+		partial.ok === false &&
+			Array.isArray(partial.applied) &&
+			partial.applied.length === 1 &&
+			failedAt?.index === 1 &&
+			Array.isArray(partial.skipped) &&
+			partial.skipped.length === 1 &&
+			String(partial.notice).includes("no rollback"),
+		JSON.stringify(partial),
+	);
+	for (const [label, bad] of [
+		["empty ops", { action: "batch", ops: [] }],
+		[
+			"oversized batch",
+			{ action: "batch", ops: Array.from({ length: 9 }, () => ({ action: "items", op: "list" })) },
+		],
+		[
+			"nested batch",
+			{ action: "batch", ops: [{ action: "batch", ops: [{ action: "items", op: "list" }] }] },
+		],
+		["handoff in batch", { action: "batch", ops: [{ action: "handoff" }] }],
+		["adopt in batch", { action: "batch", ops: [{ action: "adopt" }] }],
+	] as const) {
+		const res = await fleet(bad as Record<string, unknown>);
+		check(
+			`batch preflight refuses ${label} without mutation`,
+			res.ok === false && res.refused === true,
+			JSON.stringify(res),
+		);
+	}
+
+	for (const h of hooks.get("message_start") ?? []) h({ message: { role: "assistant" } }, ctx);
+	const refusal = await fleetRaw({
+		action: "reassign",
+		from: "nobody",
+		to: "nobody2",
+		owns: ["x"],
+	});
+	const afterRefusal = await fleetRaw({ action: "items", op: "list" });
+	check(
+		"a pure refusal releases the one-action-per-turn stamp",
+		refusal.ok === false && refusal.refused === true && afterRefusal.ok === true,
+		`${String(refusal.message)} / ${JSON.stringify(afterRefusal)}`,
+	);
+	const secondSameTurn = await fleetRaw({ action: "items", op: "list" });
+	check(
+		"a successful action keeps the turn consumed",
+		secondSameTurn.ok === false &&
+			String(secondSameTurn.message).includes("one fleet action per turn"),
+		String(secondSameTurn.message),
+	);
+	for (const h of hooks.get("message_start") ?? []) h({ message: { role: "assistant" } }, ctx);
+	const partialAgain = await fleet({
+		action: "batch",
+		ops: [
+			{
+				action: "items",
+				op: "add",
+				itemText: "batch five",
+				scope: "batch-scope",
+				owns: [join(scratch, "batch5.ts")],
+				exclusive: ["none"],
+			},
+			{ action: "items", op: "add", itemText: "missing scope two" },
+		],
+	});
+	const afterPartial = await fleetRaw({ action: "items", op: "list" });
+	check(
+		"a partial batch failure keeps the turn consumed",
+		partialAgain.ok === false &&
+			afterPartial.ok === false &&
+			String(afterPartial.message).includes("one fleet action per turn"),
+		String(afterPartial.message),
 	);
 
 	console.log("");
