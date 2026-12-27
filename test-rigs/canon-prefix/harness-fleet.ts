@@ -10,7 +10,7 @@
  *   strays     — a tool outside the definition is swept at the next tool call, and a
  *                member of the definition that registers LATE is kept, because the
  *                definition is frozen rather than the activation snapshot
- *                (`subagent_supervisor` registers after activation in a real process);
+ *                (`subagent_status` registers after activation in a real process);
  *   the wire   — `before_provider_request` sends the definition and nothing else, so a
  *                stray that is briefly in the active set never reaches the model.
  *
@@ -45,12 +45,10 @@ const fleet = await loadFleet();
 const FOREMAN_TOOLS: string[] = [...(mode.FOREMAN_TOOLS as readonly string[])];
 
 // The member withheld from the registry until after activation. A real process does this
-// to at least one of the fourteen: the tool's own extension registers it from a handler
+// to at least one foreman tool: the tool's own extension registers it from a handler
 // that runs after `session_start`, and the definition rather than the snapshot is what
 // keeps it admissible.
-const LATE = FOREMAN_TOOLS.includes("subagent_supervisor")
-	? "subagent_supervisor"
-	: FOREMAN_TOOLS[FOREMAN_TOOLS.length - 1];
+const LATE = "subagent_status";
 // Registered from the start, and outside the definition: the sweep must remove it.
 const STRAY = "ctx_probe";
 const STRAY_SNIPPET = `Operate ${STRAY}.`;

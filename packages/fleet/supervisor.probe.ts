@@ -309,6 +309,10 @@ try {
 		"foreman tool set includes subagent_reply and subagent_status",
 		names.includes("subagent_reply") && names.includes("subagent_status"),
 	);
+	check(
+		"foreman tool set omits the retired subagent_supervisor name",
+		!names.includes("subagent_supervisor"),
+	);
 	const registered = [
 		"fleet",
 		"read",
@@ -335,6 +339,11 @@ try {
 		"foreman activation keeps reply and status active",
 		applied.ok && active.includes("subagent_reply") && active.includes("subagent_status"),
 		JSON.stringify(active),
+	);
+	check(
+		"foreman activation does not report the retired name missing",
+		!applied.missing.includes("subagent_supervisor"),
+		JSON.stringify(applied.missing),
 	);
 
 	console.log("");

@@ -341,7 +341,7 @@ export default function (pi: ExtensionAPI): void {
 	 * THE FROZEN SET IS AN INVARIANT, NOT A STARTING STATE — enforced here, at the last
 	 * point before the payload is sent.
 	 *
-	 * Activation applies the fourteen once, but another extension can register tools
+	 * Activation applies the foreman set once, but another extension can register tools
 	 * later in the session (context-mode does exactly that: lazily, from its own
 	 * `before_agent_start` handler), and pi APPENDS a newly registered tool to the
 	 * active set. That silently rewrites the tool array, which sits BEFORE the messages
@@ -368,7 +368,7 @@ export default function (pi: ExtensionAPI): void {
 						? t.name
 						: "";
 			// Allowed by DEFINITION, never by the activation snapshot. A tool that belongs
-			// in the fourteen but only registered AFTER activation must be admitted, not
+			// in the foreman set but only registered AFTER activation must be admitted, not
 			// filtered away — `subagent_reply`/`subagent_status` do exactly that (observed live: a
 			// re-armed session applied twelve tools and the foreman lost the reply channel
 			// for its workers), and freezing the snapshot would have made that permanent.
@@ -448,7 +448,7 @@ export default function (pi: ExtensionAPI): void {
 			}
 			if (appliedSet.length === 0) return undefined;
 			const active = toolSet.getActiveTools();
-			// Removes STRAYS only. It must never strip a legitimate member of the fourteen
+			// Removes STRAYS only. It must never strip a legitimate member of the foreman set
 			// that arrived late, nor force the exact activation snapshot back — that would
 			// re-create the missing-tool hole the payload filter exists to avoid.
 			//

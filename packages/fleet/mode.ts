@@ -33,8 +33,7 @@ export const MODE_DIR = join(process.env.HOME ?? "/root", ".local/pi/foreman/ros
  * `read` and `image_read` are the two ingestion tools, and they sit adjacent:
  * `image_read` reads the image evidence a worker points at instead of spending
  * a worker run describing it. `subagent_status` and `subagent_reply` read pending
- * worker questions and answer them; the older `subagent_supervisor` name stays in
- * the list so a pi-subagents release that still registers it keeps its status.
+ * worker questions and answer them.
  */
 /** Fleet-owned tool names, registered together in every session and removed
  *  together from a non-foreman session or on deactivate. */
@@ -53,7 +52,6 @@ export const FOREMAN_TOOLS: readonly string[] = [
 	"canon_add",
 	"canon_remove",
 	"canon_edit",
-	"subagent_supervisor",
 	"subagent_reply",
 	"subagent_status",
 	"ipc",
@@ -89,7 +87,7 @@ export function isOn(sessionId: string): boolean {
 
 /**
  * The set that was active before activation, restored by `off`. Without it a
- * session that entered foreman mode would stay restricted to fourteen tools
+ * session that entered foreman mode would stay restricted to the foreman set
  * forever, because nothing else records what activation displaced.
  */
 export function restoreSet(sessionId: string): string[] | undefined {
@@ -160,7 +158,7 @@ export function activate(
 export function deactivate(api: ToolSetApi, sessionId: string): void {
 	const saved = restoreSet(sessionId);
 	// With no saved set there is nothing to restore TO. The registered set is a
-	// superset this session never had, and the active set is the foreman fourteen,
+	// superset this session never had, and the active set is the foreman set,
 	// so applying either would hand a deliberately restricted session a different
 	// tool array and re-bill it. Write OFF and leave the set alone.
 	if (!saved) {

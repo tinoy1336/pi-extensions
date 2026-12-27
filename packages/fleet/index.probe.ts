@@ -55,6 +55,7 @@ try {
 	let runSeq = 0;
 	const rpcCalls: Array<{ method: string; params: Record<string, unknown> }> = [];
 	const messages: Array<{ customType?: string; content?: string; details?: unknown }> = [];
+	const notifications: Array<{ message: string; level?: string }> = [];
 	const hooks = new Map<string, Array<(event: unknown, ctx?: unknown) => unknown>>();
 	const bus = new Map<string, Array<(payload: unknown) => void>>();
 	interface ToolDef {
@@ -78,7 +79,7 @@ try {
 			appendMessage: () => undefined,
 			buildContextEntries: () => [],
 		},
-		ui: { notify: () => undefined },
+		ui: { notify: (message: string, level?: string) => notifications.push({ message, level }) },
 	};
 	const handleRpc = (method: string, params: Record<string, unknown>): unknown => {
 		rpcCalls.push({ method, params });
@@ -160,6 +161,11 @@ try {
 	const mod = await import("./index.ts");
 	mod.default(pi as never);
 	for (const h of hooks.get("session_start") ?? []) h({}, ctx);
+	check(
+		"re-arm warning never names the retired subagent_supervisor tool",
+		notifications.every((n) => !n.message.includes("subagent_supervisor")),
+		notifications.map((n) => n.message).join(" | "),
+	);
 	const tool = tools.get("fleet");
 	if (!tool) throw new Error("fleet did not register its tool");
 	const registeredTool = tool as unknown as ToolDef;
