@@ -270,7 +270,7 @@
 			"absent": ["@juicesharp/rpiv-todo", "pi-subagents"],
 			"expectLoaded": 1,
 			"expectTools": {
-				"@tinoy/pi-fleet": ["fleet"]
+				"@tinoy/pi-fleet": ["fleet", "fleet_search"]
 			},
 			"expectLog": [],
 			"notes": "one entry per package, so this case loads the fleet entry alone; canon's section handoff must report canon absent only when a section is actually offered",
@@ -364,7 +364,7 @@
 				"@tinoy/pi-deepseek-cost": [],
 				"@tinoy/pi-cli-keys": [],
 				"@tinoy/pi-sudo-approve": ["sudo_approve"],
-				"@tinoy/pi-fleet": ["fleet"],
+				"@tinoy/pi-fleet": ["fleet", "fleet_search"],
 				"@tinoy/pi-io-guard": ["io_status"]
 			},
 			"expectLog": [
@@ -481,7 +481,7 @@
 				"@tinoy/pi-deepseek-cost": [],
 				"@tinoy/pi-cli-keys": [],
 				"@tinoy/pi-sudo-approve": ["sudo_approve"],
-				"@tinoy/pi-fleet": ["fleet"]
+				"@tinoy/pi-fleet": ["fleet", "fleet_search"]
 			},
 			"expectLog": [],
 			"notes": "every machine-bound package together in a container with no desktop, vault or crew: every refusal belongs at call time — measured: all 6 entries load with 0 errors"
@@ -498,7 +498,7 @@
 			],
 			"expectLoaded": 1,
 			"expectTools": {
-				"@tinoy/pi-fleet": ["fleet"]
+				"@tinoy/pi-fleet": ["fleet", "fleet_search"]
 			},
 			"expectLog": [],
 			"notes": "the case that fails today: the crew package must load with rpiv-todo absent",
@@ -530,7 +530,7 @@
 			"absent": ["@tinoy/pi-canon", "@tinoy/pi-drift-anchor", "@tinoy/pi-todo-parent"],
 			"expectLoaded": 1,
 			"expectTools": {
-				"@tinoy/pi-fleet": ["fleet"]
+				"@tinoy/pi-fleet": ["fleet", "fleet_search"]
 			},
 			"expectLog": [],
 			"env": {
@@ -626,7 +626,7 @@
 			"expectLoaded": 2,
 			"expectTools": {
 				"@tinoy/pi-no-subagent-fork": [],
-				"@tinoy/pi-fleet": ["fleet"]
+				"@tinoy/pi-fleet": ["fleet", "fleet_search"]
 			},
 			"expectLog": [],
 			"notes": "both rewrite subagent calls; ordering matters, so the case runs in both load orders"
@@ -639,7 +639,7 @@
 			"expectLoaded": 2,
 			"expectTools": {
 				"@tinoy/pi-image-read": ["image_read"],
-				"@tinoy/pi-fleet": ["fleet"]
+				"@tinoy/pi-fleet": ["fleet", "fleet_search"]
 			},
 			"expectLog": [],
 			"notes": "both touch the active tool set; the case runs in both load orders"
@@ -666,7 +666,7 @@
 			"expectLoaded": 2,
 			"expectTools": {
 				"@tinoy/pi-deepseek-cost": [],
-				"@tinoy/pi-fleet": ["fleet"]
+				"@tinoy/pi-fleet": ["fleet", "fleet_search"]
 			},
 			"expectLog": [],
 			"notes": "both read the tariff package"
