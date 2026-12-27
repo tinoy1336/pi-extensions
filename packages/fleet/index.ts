@@ -23,7 +23,14 @@ import { statSync } from "node:fs";
 import { hostname } from "node:os";
 import { basename, join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { argText, clip, type HeaderPart, hookLog, safeToolHeader } from "@tinoy/pi-ext-lib";
+import {
+	argText,
+	clip,
+	globOverlap,
+	type HeaderPart,
+	hookLog,
+	safeToolHeader,
+} from "@tinoy/pi-ext-lib";
 import { ioRoot, readClaim, writeClaim } from "@tinoy/pi-io-guard/claims.ts";
 import { identityClaimLive } from "@tinoy/pi-io-guard/identity.ts";
 import { Type } from "typebox";
@@ -508,6 +515,7 @@ export default function (pi: ExtensionAPI): void {
 			reason: advice.reason,
 			contextTokens: advice.contextTokens,
 			idleMs: advice.idleMs,
+			warmCostCny: advice.warmCostCny,
 			expectedFreshCny: advice.expectedFreshCny,
 			thresholdCny: advice.thresholdCny,
 			score: advice.score,
@@ -516,6 +524,28 @@ export default function (pi: ExtensionAPI): void {
 			...(forced ? { forced: true } : {}),
 			...(outcome ? { outcome } : {}),
 		});
+	}
+
+	/** Fresh-hire cost estimate for a task brief, from the baseline or fallback. */
+	function freshHireEstimate(taskText: string): {
+		class: string;
+		expectedCny: number;
+		neighbours: number;
+		fallback: boolean;
+	} {
+		return reuse.freshHireCost(taskText, reuse.loadFreshBaseline(), Date.now());
+	}
+
+	/** Approximate cost of one warm request at the configured tariff rates. */
+	function warmCostFor(
+		contextTokens: number | null,
+		promptTokens: number,
+		idleMs: number | null,
+	): ReturnType<typeof reuse.warmRequestCost> | null {
+		if (typeof contextTokens !== "number" || !Number.isFinite(contextTokens)) return null;
+		const price = reuse.houseReusePrice();
+		if (!price.ok) return null;
+		return reuse.warmRequestCost(contextTokens, promptTokens, price.price, idleMs);
 	}
 
 	function completionWarmAdviceLine(w: roster.Worker): string {
@@ -573,14 +603,97 @@ export default function (pi: ExtensionAPI): void {
 				scope: w.scope,
 				scopeSimilarity: Number(sim.toFixed(3)),
 				verdict: advice.verdict,
-				score: advice.score,
+				...(advice.score !== null ? { score: advice.score } : {}),
+				...(advice.warmCostCny !== null ? { warmCostCny: advice.warmCostCny } : {}),
 				contextTokens: advice.contextTokens,
-				expectedFreshCny: advice.expectedFreshCny,
-				thresholdCny: advice.thresholdCny,
+				...(advice.expectedFreshCny !== null ? { expectedFreshCny: advice.expectedFreshCny } : {}),
+				...(advice.thresholdCny !== null ? { thresholdCny: advice.thresholdCny } : {}),
+				...(advice.expectedSavingCny !== null
+					? { expectedSavingCny: advice.expectedSavingCny }
+					: {}),
 				advice: reuse.adviceLine(advice),
 			});
 		}
 		out.sort((a, b) => Number(b.scopeSimilarity) - Number(a.scopeSimilarity));
+		return out.slice(0, 3);
+	}
+
+	/** Settled warm workers whose scope or prior claims already cover a hire's slice. */
+	function hireReuseCandidates(
+		sessionId: string,
+		taskText: string,
+		owns: string[],
+	): Array<Record<string, unknown>> {
+		const price = reuse.houseReusePrice();
+		const entries = reuse.loadFreshBaseline();
+		const now = Date.now();
+		const taskVec = reuse.taskVector(taskText);
+		const out: Array<Record<string, unknown>> = [];
+		for (const w of roster.load(sessionId).crew) {
+			if (
+				w.state !== "idle" &&
+				w.state !== "completed" &&
+				w.state !== "failed" &&
+				w.state !== "stopped"
+			)
+				continue;
+			const sim = reuse.cosine(taskVec, reuse.taskVector(w.scope));
+			const claimsOverlap = owns.filter((n) =>
+				[...w.owns, ...w.exclusive].some((c) => globOverlap(n, c)),
+			);
+			if (sim < reuse.NEIGHBOR_MIN_SIM && claimsOverlap.length === 0) continue;
+			const usage = workerUsage(w.runIds);
+			const W = usage?.window ?? usage?.windowPeak ?? null;
+			const idleMs =
+				typeof w.lastActivityAt === "number" ? Math.max(0, now - w.lastActivityAt) : null;
+			const advice = price.ok
+				? reuse.warmReuseAdvice({
+						worker: w.name,
+						W,
+						idleMs,
+						taskText,
+						contextLimit: usage?.contextLimit ?? null,
+						entries,
+						price: price.price,
+						nowMs: now,
+					})
+				: null;
+			const savingCny =
+				advice && advice.expectedFreshCny !== null && advice.warmCostCny !== null
+					? Number((advice.expectedFreshCny - advice.warmCostCny).toFixed(4))
+					: null;
+			out.push({
+				worker: w.name,
+				state: w.state,
+				scope: w.scope,
+				scopeSimilarity: Number(sim.toFixed(3)),
+				...(claimsOverlap.length ? { claimsOverlap } : {}),
+				contextTokens: W,
+				idleMs,
+				...(advice
+					? {
+							verdict: advice.verdict,
+							...(advice.score !== null ? { score: advice.score } : {}),
+							...(advice.warmCostCny !== null ? { warmCostCny: advice.warmCostCny } : {}),
+							...(advice.expectedFreshCny !== null
+								? { expectedFreshCny: advice.expectedFreshCny }
+								: {}),
+							...(advice.thresholdCny !== null ? { thresholdCny: advice.thresholdCny } : {}),
+							...(advice.expectedSavingCny !== null
+								? { expectedSavingCny: advice.expectedSavingCny }
+								: {}),
+							...(savingCny !== null ? { savingCny } : {}),
+							advice: reuse.adviceLine(advice),
+						}
+					: {}),
+			});
+		}
+		out.sort(
+			(a, b) =>
+				((b.claimsOverlap as string[] | undefined)?.length ?? 0) -
+					((a.claimsOverlap as string[] | undefined)?.length ?? 0) ||
+				Number(b.scopeSimilarity) - Number(a.scopeSimilarity),
+		);
 		return out.slice(0, 3);
 	}
 
@@ -595,10 +708,15 @@ export default function (pi: ExtensionAPI): void {
 				reason: advice.reason,
 				contextTokens: advice.contextTokens,
 				idleMs: advice.idleMs,
-				expectedFreshCny: advice.expectedFreshCny,
-				thresholdCny: advice.thresholdCny,
-				expectedSavingCny: advice.expectedSavingCny,
-				score: advice.score,
+				...(advice.warmCostCny !== null ? { warmCostCny: advice.warmCostCny } : {}),
+				promptTokens: advice.promptTokens,
+				...(advice.contextRate !== null ? { contextRate: advice.contextRate } : {}),
+				...(advice.expectedFreshCny !== null ? { expectedFreshCny: advice.expectedFreshCny } : {}),
+				...(advice.thresholdCny !== null ? { thresholdCny: advice.thresholdCny } : {}),
+				...(advice.expectedSavingCny !== null
+					? { expectedSavingCny: advice.expectedSavingCny }
+					: {}),
+				...(advice.score !== null ? { score: advice.score } : {}),
 				neighbours: advice.neighbours,
 				fallback: advice.fallback,
 				...(forced ? { forced: true } : {}),
@@ -878,16 +996,12 @@ export default function (pi: ExtensionAPI): void {
 				const contextFill = usage?.window ?? null;
 				const contextLimit = usage?.contextLimit ?? null;
 				const last = row ? rowLastActivity(row) : null;
+				const idleMs = last !== null ? Math.max(0, Date.now() - last) : null;
+				const warmCost = warmCostFor(contextFill, 0, idleMs);
 				const reuseAdvice =
 					w.state === "live"
 						? null
-						: warmAdviceFor(
-								w.name,
-								w.scope,
-								contextFill,
-								last !== null ? Math.max(0, Date.now() - last) : null,
-								contextLimit,
-							);
+						: warmAdviceFor(w.name, w.scope, contextFill, idleMs, contextLimit);
 				const landings = landingsReport(w);
 				return {
 					name: w.name,
@@ -896,7 +1010,7 @@ export default function (pi: ExtensionAPI): void {
 					...(w.originalScope ? { originalScope: w.originalScope } : {}),
 					// Measured from the STATUS row when it is known (the roster's own
 					// stamp is only "time since hire"); null = unknown, not zero.
-					idleSeconds: last !== null ? Math.max(0, Math.round((Date.now() - last) / 1000)) : null,
+					idleSeconds: idleMs !== null ? Math.round(idleMs / 1000) : null,
 					// Cumulative SPEND over every run this identity has used (uncached input
 					// + output, cache reads excluded) — a burn figure, never a size, and it
 					// never falls because a resume adds a run.
@@ -907,6 +1021,7 @@ export default function (pi: ExtensionAPI): void {
 					context: formatContext(contextFill, contextLimit),
 					contextFill,
 					contextLimit,
+					warmRequestCostCny: warmCost?.costCny ?? null,
 					// A HIGH-WATER MARK, not current usage: the largest single request any
 					// of the worker's runs ever sent. It cannot fall, so a compacted worker
 					// stays peaked — compare `context` above against the window instead.
@@ -966,6 +1081,9 @@ export default function (pi: ExtensionAPI): void {
 						...("originalScope" in c && c.originalScope ? { originalScope: c.originalScope } : {}),
 						idleSeconds: c.idleSeconds,
 						context: c.context,
+						contextFill: c.contextFill,
+						contextLimit: c.contextLimit,
+						warmRequestCostCny: c.warmRequestCostCny,
 						spentTokens: c.spentTokens,
 						fatigue: c.fatigue,
 						owns: c.owns,
@@ -1077,6 +1195,9 @@ export default function (pi: ExtensionAPI): void {
 			const leaseErr = leaseClaimConflict(workerName, decl.exclusive);
 			if (leaseErr) return refuse(action, leaseErr);
 			const warnings = broadClaimWarnings(decl.owns);
+			const hireTaskText = `${scope}\n${callerTask.text}`;
+			const freshHire = freshHireEstimate(hireTaskText);
+			const reuseCandidates = hireReuseCandidates(session, hireTaskText, decl.owns);
 
 			const worker = roster.newWorker(workerName, scope);
 			worker.owns = decl.owns;
@@ -1155,6 +1276,8 @@ export default function (pi: ExtensionAPI): void {
 					handle: { asyncRunId: worker.asyncRunId, childIndex: worker.childIndex },
 					scope: worker.scope,
 					reuse: { decision: "none" },
+					freshHire,
+					...(reuseCandidates.length ? { warmReuseCandidates: reuseCandidates } : {}),
 					claims: { owns: worker.owns, exclusive: worker.exclusive },
 					...(revivedFrom ? { revived: true, revivedFrom } : {}),
 					...(warnings.length ? { claimWarnings: warnings } : {}),
@@ -2253,16 +2376,15 @@ export default function (pi: ExtensionAPI): void {
 			if (bs) openRows = await board.openRowsFor(bs, w.name);
 			const reportPath = reportPathFor(w, session);
 			const statusUsage = workerUsage(w.runIds);
+			const statusContext = statusUsage?.window ?? statusUsage?.windowPeak ?? null;
+			const statusLimit = statusUsage?.contextLimit ?? null;
+			const statusIdleMs = last !== null ? Math.max(0, now - last) : null;
+			const statusSpent = statusUsage?.tokens ?? (row ? rowTokens(row) : null);
+			const nextWarm = warmCostFor(statusContext, 0, statusIdleMs);
 			const statusAdvice =
 				w.state === "live"
 					? null
-					: warmAdviceFor(
-							w.name,
-							w.scope,
-							statusUsage?.window ?? statusUsage?.windowPeak ?? null,
-							last !== null ? Math.max(0, now - last) : null,
-							statusUsage?.contextLimit ?? null,
-						);
+					: warmAdviceFor(w.name, w.scope, statusContext, statusIdleMs, statusLimit);
 			const compact = {
 				name: w.name,
 				state: w.state,
@@ -2274,7 +2396,14 @@ export default function (pi: ExtensionAPI): void {
 				elapsed: human(elapsedMs),
 				currentTool: tool,
 				currentToolSeconds: toolAge,
-				idleSeconds: last !== null ? Math.max(0, Math.round((now - last) / 1000)) : null,
+				context: formatContext(statusContext, statusLimit),
+				contextFill: statusContext,
+				contextLimit: statusLimit,
+				idleSeconds: statusIdleMs !== null ? Math.round(statusIdleMs / 1000) : null,
+				idleMs: statusIdleMs,
+				spentTokens: statusSpent,
+				warmRequestCostCny: nextWarm?.costCny ?? null,
+				...(nextWarm ? { warmRequestContextRate: nextWarm.contextRate } : {}),
 				owns: w.owns,
 				exclusive: w.exclusive,
 				leases: activeLeases.map((l) => ({
@@ -2651,6 +2780,33 @@ export default function (pi: ExtensionAPI): void {
 					`${w.name} already ${row.state} — nothing to steer. Assign for a new task, or retire it.`,
 				);
 			}
+			const steerUsage = workerUsage(w.runIds);
+			const steerContext = steerUsage?.window ?? steerUsage?.windowPeak ?? null;
+			const steerLimit = steerUsage?.contextLimit ?? null;
+			const steerLast = row ? rowLastActivity(row) : null;
+			const steerIdleMs =
+				steerLast !== null
+					? Math.max(0, Date.now() - steerLast)
+					: typeof w.lastActivityAt === "number"
+						? Math.max(0, Date.now() - w.lastActivityAt)
+						: null;
+			const steerTaskText = `${w.scope}\n${msg}`;
+			const steerAdvice = warmAdviceFor(
+				w.name,
+				steerTaskText,
+				steerContext,
+				steerIdleMs,
+				steerLimit,
+			);
+			const steerPromptTokens = reuse.estimatePromptTokens(msg);
+			const steerWarmCost = warmCostFor(steerContext, steerPromptTokens, steerIdleMs);
+			const steerFresh = freshHireEstimate(steerTaskText);
+			const steerWarning =
+				typeof steerContext === "number" && steerContext > reuse.WARM_FLOOR_TOKENS
+					? `steer warning: ${w.name}'s context fill is ${steerContext} tokens (${formatContext(steerContext, steerLimit) ?? `${steerContext} tokens`}), above the ${reuse.WARM_FLOOR_TOKENS}-token warm floor — steering re-sends that carried context` +
+						(steerWarmCost ? `, adding about ${steerWarmCost.costCny.toFixed(4)} CNY` : "") +
+						`; a fresh hire task is estimated at ${steerFresh.expectedCny.toFixed(4)} CNY.`
+					: null;
 			const reply = await rpc(pi, "steer", {
 				id: w.asyncRunId,
 				index: w.childIndex,
@@ -2670,6 +2826,7 @@ export default function (pi: ExtensionAPI): void {
 					{ ok: false, action },
 				);
 			}
+			if (steerAdvice) logWarmAdvice(steerAdvice, false, "steer");
 			// A live contact is proof the run is alive and resumable: any earlier
 			// not-resumable verdict is stale by definition.
 			if (w.state === "not-resumable") {
@@ -2683,6 +2840,33 @@ export default function (pi: ExtensionAPI): void {
 					action,
 					worker: w.name,
 					handle: { asyncRunId: w.asyncRunId, childIndex: w.childIndex },
+					context: formatContext(steerContext, steerLimit),
+					contextFill: steerContext,
+					contextLimit: steerLimit,
+					idleMs: steerIdleMs,
+					steerCost: {
+						contextTokens: steerContext,
+						promptTokens: steerPromptTokens,
+						...(steerWarmCost
+							? {
+									costCny: steerWarmCost.costCny,
+									contextRate: steerWarmCost.contextRate,
+									contextCostCny: steerWarmCost.contextCostCny,
+									promptCostCny: steerWarmCost.promptCostCny,
+								}
+							: {}),
+						freshHireCny: steerFresh.expectedCny,
+						freshHireClass: steerFresh.class,
+						...(steerWarmCost
+							? {
+									freshMinusSteerCny: Number(
+										(steerFresh.expectedCny - steerWarmCost.costCny).toFixed(4),
+									),
+								}
+							: {}),
+					},
+					...warmAdviceField(steerAdvice),
+					...(steerWarning ? { warmAdviceWarning: steerWarning } : {}),
 					receipt: reply.data,
 					notice: "a queued steer is not a consumed one — confirm the effect on the next wake.",
 					nextLegalActions: nextLegal(w),

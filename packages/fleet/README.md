@@ -156,10 +156,13 @@ by the final summary or child transcript — and never reports a directory or th
 output log as the report path; it is recorded on the worker when a completion resolves it.
 `claims set|narrow|release` and `reassign` edit ownership while live only; a settled
 worker's claim is empty until its next assign. `status` returns one compact record per
-worker (state, current tool, elapsed, current scope and original scope when changed,
-claims, leases, open board rows, last report path and queued steer count), `rows` returns a
-one-line board summary, and `roster` defaults to a compact summary with full records behind
-`detail: "full"`.
+worker (state, current tool, elapsed, context fill (`context`, `contextFill`, `contextLimit`),
+idle time (`idleSeconds`, `idleMs`), cumulative spend (`spentTokens`), the approximate cost
+of one more warm request (`warmRequestCostCny`, with `warmRequestContextRate`), current
+scope and original scope when
+changed, claims, leases, open board rows, last report path and queued steer count), `rows`
+returns a one-line board summary, and `roster` defaults to a compact per-worker summary with
+context fill, idle, spend and warm-request cost plus full records behind `detail: "full"`.
 
 **Warm reuse may relabel a settled worker; mid-run scope changes are refused.** `assign`
 to a settled warm worker (`idle`, `completed`, `failed`, `stopped`) may pass a new `scope`:
@@ -179,7 +182,23 @@ similarity below the fitted miss-token threshold) or idle past the 30-minute cac
 breakpoint, is refused with the numbers and the next step (retire, then hire).
 `forceWarm: true` overrides the refusal only when the item needs that worker's uncommitted
 state or exact claim. Warm assigns carry a `warmAdvice` field, and `roster`/`status` show
-the same advice for settled workers. The foreman receives the score without asking: a
+the same advice for settled workers. The advice figures are derived at runtime from the
+configured tariff table: `warmCostCny` is the approximate cost of the warm request
+(carried context plus the new prompt, with context billed at the cache-hit rate while warm
+and the cache-miss rate past the 30-minute breakpoint), `expectedFreshCny` is the fresh-hire
+estimate, `thresholdCny` is the fitted fresh-cost boundary, `expectedSavingCny` is
+`thresholdCny - expectedFreshCny`, `score` is `expectedFreshCny / thresholdCny`, and
+`promptTokens`/`contextRate` state the pricing basis. Numeric fields are omitted only when
+the context itself is unmeasured; measured replies never carry null cost fields. `steer`
+reports the worker's `contextFill` and `idleMs`, a `steerCost` block with `promptTokens`,
+`costCny`, `freshHireCny`, `freshMinusSteerCny` and the tariff `contextRate`, the same
+`warmAdvice` field, and a `warmAdviceWarning` above the 150k warm floor because steering a
+large-context worker re-sends its whole context. `hire` reports `freshHire` (expected cost,
+class and baseline neighbour count) and lists up to three settled warm workers under
+`warmReuseCandidates` when their scope text or prior claims already cover part of the new
+`owns`, each with its `claimsOverlap`, verdict, `warmCostCny`, `expectedFreshCny`,
+`thresholdCny`, `savingCny` (fresh cost minus warm-request cost) and advice line. The
+foreman receives the score without asking: a
 completion notice (`fleet-complete`/`fleet-failure`) for a settled worker whose context is
 above the warm floor appends its warm-reuse line, and `items add` lists up to three matching
 settled workers under `warmReuseCandidates` with their verdict, `score` (expected fresh

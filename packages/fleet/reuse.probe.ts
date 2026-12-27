@@ -242,6 +242,23 @@ const twicePrice = reuse.warmReuseAdvice({
 	nowMs: now,
 });
 near("threshold scales with the tariff miss price", twicePrice.thresholdCny ?? -1, 1.28, 1e-9);
+const warmReq = reuse.warmRequestCost(400_000, 100, price, 0);
+check(
+	"warm request prices cached context at the hit rate and the prompt at the miss rate",
+	warmReq.contextRate === "cacheHit" && Math.abs(warmReq.costCny - 0.0081) < 1e-9,
+	JSON.stringify(warmReq),
+);
+const coldReq = reuse.warmRequestCost(400_000, 100, price, reuse.COLD_IDLE_MS);
+check(
+	"cold warm request re-bills the carried context at the miss rate",
+	coldReq.contextRate === "cacheMiss" && Math.abs(coldReq.costCny - 0.4001) < 1e-9,
+	JSON.stringify(coldReq),
+);
+check(
+	"freshHireCost returns the fallback class estimate",
+	reuse.freshHireCost("fix dock panel layout", []).expectedCny ===
+		reuse.FALLBACK_CLASS_COST_CNY.fix,
+);
 check(
 	"line names the verdict and worker",
 	reuse.adviceLine(fresh).includes("ada") && reuse.adviceLine(fresh).includes("FRESH"),

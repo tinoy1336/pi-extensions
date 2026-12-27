@@ -117,6 +117,12 @@ export interface WarmReuseAdvice {
 	contextTokens: number | null;
 	idleMs: number | null;
 	class: string;
+	/** Approximate cost of one warm request: context fill plus the new task prompt. */
+	warmCostCny: number | null;
+	/** Approximate tokens of the new prompt (task text at four characters per token). */
+	promptTokens: number;
+	/** Rate used for the carried context on this request. */
+	contextRate: "cacheHit" | "cacheMiss" | null;
 	expectedFreshCny: number | null;
 	thresholdCny: number | null;
 	expectedSavingCny: number | null;
@@ -238,6 +244,57 @@ export function houseReusePrice(): { ok: true; price: ReusePrice } | { ok: false
 	};
 }
 
+/** Approximate tokens in a prompt: four characters per token. */
+export function estimatePromptTokens(text: string): number {
+	const trimmed = text.trim();
+	return trimmed === "" ? 0 : Math.max(1, Math.ceil(trimmed.length / 4));
+}
+
+/**
+ * Approximate cost of one warm request at the configured tariff rates: the
+ * carried context is billed at cacheHit while warm and cacheMiss once idle past
+ * the cache breakpoint; the new prompt is always billed at cacheMiss.
+ */
+export function warmRequestCost(
+	contextTokens: number,
+	promptTokens: number,
+	price: ReusePrice,
+	idleMs: number | null,
+): {
+	costCny: number;
+	contextRate: "cacheHit" | "cacheMiss";
+	contextCostCny: number;
+	promptCostCny: number;
+} {
+	const cold = typeof idleMs === "number" && Number.isFinite(idleMs) && idleMs >= COLD_IDLE_MS;
+	const contextRate = cold ? "cacheMiss" : "cacheHit";
+	const contextPrice = cold ? price.cacheMiss : price.cacheHit;
+	const contextCostCny = (Math.max(0, contextTokens) * contextPrice) / 1_000_000;
+	const promptCostCny = (Math.max(0, promptTokens) * price.cacheMiss) / 1_000_000;
+	return {
+		costCny: Number((contextCostCny + promptCostCny).toFixed(6)),
+		contextRate,
+		contextCostCny: Number(contextCostCny.toFixed(6)),
+		promptCostCny: Number(promptCostCny.toFixed(6)),
+	};
+}
+
+/** The fresh-hire estimate for a task brief, from the fresh baseline or fallback. */
+export function freshHireCost(
+	taskText: string,
+	entries: FreshBaselineEntry[] = loadFreshBaseline(),
+	nowMs?: number,
+): { class: string; expectedCny: number; neighbours: number; fallback: boolean } {
+	const cls = classifyTask(taskText);
+	const estimate = expectedFreshCost(entries, cls, taskVector(taskText), nowMs ?? Date.now());
+	return {
+		class: cls,
+		expectedCny: Number(estimate.costCny.toFixed(4)),
+		neighbours: estimate.neighbours,
+		fallback: estimate.fallback,
+	};
+}
+
 /**
  * The advisory verdict. Guardrails run first in this order: unknown context
  * defers to the existing reuse check; the correctness cap overrides everything;
@@ -246,6 +303,8 @@ export function houseReusePrice(): { ok: true; price: ReusePrice } | { ok: false
 export function warmReuseAdvice(input: WarmReuseInput): WarmReuseAdvice {
 	const { worker, W, idleMs, taskText, price } = input;
 	const cls = classifyTask(taskText);
+	const promptTokens = estimatePromptTokens(taskText);
+	const estimate = freshHireCost(taskText, input.entries ?? [], input.nowMs ?? Date.now());
 	const base: WarmReuseAdvice = {
 		worker,
 		verdict: "warm",
@@ -253,12 +312,15 @@ export function warmReuseAdvice(input: WarmReuseInput): WarmReuseAdvice {
 		contextTokens: W,
 		idleMs,
 		class: cls,
-		expectedFreshCny: null,
+		warmCostCny: null,
+		promptTokens,
+		contextRate: null,
+		expectedFreshCny: estimate.expectedCny,
 		thresholdCny: null,
 		expectedSavingCny: null,
 		score: null,
-		neighbours: 0,
-		fallback: false,
+		neighbours: estimate.neighbours,
+		fallback: estimate.fallback,
 	};
 	if (typeof W !== "number" || !Number.isFinite(W) || W <= 0) {
 		return {
@@ -266,33 +328,34 @@ export function warmReuseAdvice(input: WarmReuseInput): WarmReuseAdvice {
 			reason: "context unknown — no warm-reuse advice; the existing reuse check applies",
 		};
 	}
+	const miss = price.cacheMiss > 0 ? price.cacheMiss : 1;
+	const warm = warmRequestCost(W, promptTokens, price, idleMs);
+	const thresholdCny = FRESH_THRESHOLD_MISS_TOKENS * W * (miss / 1_000_000);
+	const saving = thresholdCny - estimate.expectedCny;
+	const score = thresholdCny > 0 ? Number((estimate.expectedCny / thresholdCny).toFixed(4)) : null;
+	const measured: WarmReuseAdvice = {
+		...base,
+		warmCostCny: warm.costCny,
+		contextRate: warm.contextRate,
+		thresholdCny: Number(thresholdCny.toFixed(4)),
+		expectedSavingCny: Number(saving.toFixed(4)),
+		score,
+	};
 	const limit = input.contextLimit;
 	if (typeof limit === "number" && limit > 0 && W >= CORRECTNESS_CAP_FRACTION * limit) {
 		return {
-			...base,
+			...measured,
 			verdict: "fresh",
 			reason: `correctness cap: context is at or above ${Math.round(CORRECTNESS_CAP_FRACTION * 100)}% of the ${limit}-token limit`,
 		};
 	}
 	if (W <= WARM_FLOOR_TOKENS) {
-		return { ...base, reason: `context at or below the ${WARM_FLOOR_TOKENS}-token warm floor` };
+		return {
+			...measured,
+			reason: `context at or below the ${WARM_FLOOR_TOKENS}-token warm floor`,
+		};
 	}
-	const vec = taskVector(taskText);
-	const estimate = expectedFreshCost(input.entries ?? [], cls, vec, input.nowMs ?? Date.now());
-	const thresholdCny =
-		FRESH_THRESHOLD_MISS_TOKENS * W * ((price.cacheMiss > 0 ? price.cacheMiss : 1) / 1_000_000);
-	const saving = thresholdCny - estimate.costCny;
-	const score = thresholdCny > 0 ? Number((estimate.costCny / thresholdCny).toFixed(4)) : null;
-	const measured: WarmReuseAdvice = {
-		...base,
-		expectedFreshCny: Number(estimate.costCny.toFixed(4)),
-		thresholdCny: Number(thresholdCny.toFixed(4)),
-		expectedSavingCny: Number(saving.toFixed(4)),
-		score,
-		neighbours: estimate.neighbours,
-		fallback: estimate.fallback,
-	};
-	if (estimate.costCny < thresholdCny) {
+	if (estimate.expectedCny < thresholdCny) {
 		return {
 			...measured,
 			verdict: "fresh",
@@ -328,13 +391,13 @@ export function adviceLine(advice: WarmReuseAdvice): string {
 		const numbers =
 			advice.expectedFreshCny === null
 				? ""
-				: `, expected fresh task ${advice.expectedFreshCny.toFixed(2)} CNY below the ${advice.thresholdCny?.toFixed(2)} CNY threshold (score ${advice.score?.toFixed(2)}; about ${advice.expectedSavingCny?.toFixed(2)} CNY cheaper)`;
+				: `, expected fresh task ${advice.expectedFreshCny.toFixed(2)} CNY below the ${advice.thresholdCny?.toFixed(2)} CNY threshold (score ${advice.score?.toFixed(2)}; about ${advice.expectedSavingCny?.toFixed(2)} CNY cheaper; warm request ~${advice.warmCostCny?.toFixed(2)} CNY)`;
 		return `${advice.worker} — hire FRESH instead of reusing: ${ctx}, ${idle}, ${advice.reason}${numbers}. Retire then hire; pass forceWarm:true only if this item needs the worker's uncommitted state or exact claim.`;
 	}
 	const numbers =
 		advice.expectedFreshCny === null
 			? ""
-			: `; expected fresh task ${advice.expectedFreshCny.toFixed(2)} CNY vs ${advice.thresholdCny?.toFixed(2)} CNY threshold (score ${advice.score?.toFixed(2)})`;
+			: `; expected fresh task ${advice.expectedFreshCny.toFixed(2)} CNY vs ${advice.thresholdCny?.toFixed(2)} CNY threshold (score ${advice.score?.toFixed(2)}; warm request ~${advice.warmCostCny?.toFixed(2)} CNY)`;
 	return `${advice.worker} — warm reuse is fine: ${ctx}, ${idle}, ${advice.reason}${numbers}.`;
 }
 
@@ -401,6 +464,7 @@ export interface WarmAdviceLogRow {
 	reason: string;
 	contextTokens: number | null;
 	idleMs: number | null;
+	warmCostCny?: number | null;
 	expectedFreshCny: number | null;
 	thresholdCny: number | null;
 	score: number | null;

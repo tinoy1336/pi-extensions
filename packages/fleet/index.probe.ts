@@ -704,6 +704,13 @@ try {
 		fayAdvice?.verdict === "fresh",
 		JSON.stringify(fayAdvice),
 	);
+	check(
+		"measured warm advice fills real tariff cost figures and no null cost fields",
+		["warmCostCny", "expectedFreshCny", "thresholdCny", "expectedSavingCny", "score"].every(
+			(k) => typeof fayAdvice?.[k] === "number",
+		),
+		JSON.stringify(fayAdvice),
+	);
 	const fayComplete = messages.find(
 		(m) => m.customType === "fleet-complete" && String(m.content).includes("fay"),
 	);
@@ -765,6 +772,24 @@ try {
 			fayForcedAdvice?.verdict === "fresh",
 		JSON.stringify(fayForcedAdvice),
 	);
+	const faySteer = await fleet({
+		action: "steer",
+		name: "fay",
+		message: "fix dock panel layout",
+	});
+	const faySteerCost = faySteer.steerCost as Record<string, unknown> | undefined;
+	check(
+		"steer reports context fill, added cost, fresh-hire comparison and a warm-floor warning",
+		faySteer.ok === true &&
+			faySteer.contextFill === 400_000 &&
+			typeof faySteerCost?.costCny === "number" &&
+			Number(faySteerCost.costCny) > 0 &&
+			typeof faySteerCost?.freshHireCny === "number" &&
+			Number(faySteerCost.freshHireCny) > 0 &&
+			(faySteer.warmAdvice as Record<string, unknown> | undefined)?.verdict === "fresh" &&
+			String(faySteer.warmAdviceWarning).includes("warm floor"),
+		JSON.stringify(faySteer),
+	);
 
 	const gus = await setupUsage("gus", "fix dock panel layout", 80_000);
 	check("small-context fixture worker hired", gus !== null);
@@ -776,6 +801,24 @@ try {
 		"small-context worker gets a warm verdict",
 		gusAdvice?.verdict === "warm",
 		JSON.stringify(gusAdvice),
+	);
+	check(
+		"small-context warm advice also carries real cost figures",
+		["warmCostCny", "expectedFreshCny", "thresholdCny", "expectedSavingCny", "score"].every(
+			(k) => typeof gusAdvice?.[k] === "number",
+		) && Object.values(gusAdvice ?? {}).every((v) => v !== null),
+		JSON.stringify(gusAdvice),
+	);
+	const gusCompact = gusStatus.worker as Record<string, unknown> | undefined;
+	check(
+		"compact status reports context fill, idle, spend and one warm request cost",
+		gusCompact?.contextFill === 80_000 &&
+			String(gusCompact?.context).includes("80k/1.0M") &&
+			typeof gusCompact?.idleSeconds === "number" &&
+			typeof gusCompact?.spentTokens === "number" &&
+			typeof gusCompact?.warmRequestCostCny === "number" &&
+			Number(gusCompact.warmRequestCostCny) > 0,
+		JSON.stringify(gusCompact),
 	);
 	const gusAssign = await fleet({
 		action: "assign",
@@ -790,6 +833,44 @@ try {
 		"warm assign proceeds and carries the warm advice",
 		gusAssign.ok === true && gusAssignedAdvice?.verdict === "warm",
 		JSON.stringify(gusAssignedAdvice),
+	);
+	const ivy = await setupUsage("ivy", "dock panel layout", 80_000);
+	check("settled overlap fixture worker hired", ivy !== null);
+	const overlapHire = await fleet({
+		action: "hire",
+		name: "jack",
+		scope: "unrelated calendar widget",
+		task: ["build calendar widget"],
+		owns: [join(scratch, "ivy.ts")],
+		exclusive: ["none"],
+	});
+	const hireCandidates = (overlapHire.warmReuseCandidates ?? []) as Array<Record<string, unknown>>;
+	const ivyCandidate = hireCandidates.find((c) => c.worker === "ivy");
+	const freshHire = overlapHire.freshHire as Record<string, unknown> | undefined;
+	check(
+		"hire reports the fresh-hire cost and names a settled warm worker covering part of the owns with its saving",
+		overlapHire.ok === true &&
+			typeof freshHire?.expectedCny === "number" &&
+			Number(freshHire.expectedCny) > 0 &&
+			ivyCandidate !== undefined &&
+			Array.isArray(ivyCandidate.claimsOverlap) &&
+			(ivyCandidate.claimsOverlap as string[]).includes(join(scratch, "ivy.ts")) &&
+			typeof ivyCandidate.savingCny === "number",
+		JSON.stringify({ freshHire, hireCandidates }),
+	);
+	const scopeHire = await fleet({
+		action: "hire",
+		name: "kate",
+		scope: "fix dock panel layout again",
+		task: ["fix dock panel layout"],
+		owns: [join(scratch, "kate.ts")],
+		exclusive: ["none"],
+	});
+	const scopeCandidates = (scopeHire.warmReuseCandidates ?? []) as Array<Record<string, unknown>>;
+	check(
+		"hire names a settled warm candidate by scope match too",
+		scopeHire.ok === true && scopeCandidates.some((c) => c.worker === "ivy"),
+		JSON.stringify(scopeCandidates),
 	);
 	const adviceLog = join(foremanDir, "warm-advice-log.jsonl");
 	const logRows = existsSync(adviceLog)
