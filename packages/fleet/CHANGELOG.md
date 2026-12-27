@@ -1,3 +1,13 @@
+## [0.7.0](https://github.com/tinoy1336/pi-extensions/compare/fleet-v0.6.0...fleet-v0.7.0) (2026-12-27)
+
+### Features
+
+* **fleet:** close foreman read, search and batch gaps ([bc6d682](https://github.com/tinoy1336/pi-extensions/commit/bc6d682f433cc00cd7a7234a3d844fefc78c5fae))
+
+### Bug Fixes
+
+* **fleet:** harden widen approvals, warm lifecycle and completion notices ([ceb4391](https://github.com/tinoy1336/pi-extensions/commit/ceb43915c31b18f29a704e56025e7d953f49fcea))
+
 ## [0.6.0](https://github.com/tinoy1336/pi-extensions/compare/fleet-v0.5.1...fleet-v0.6.0) (2026-12-26)
 
 ### Features
