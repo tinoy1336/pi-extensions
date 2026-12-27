@@ -273,6 +273,18 @@ function wire(pi: ExtensionAPI): void {
 
 	// ---------- inbound envelopes ----------
 
+	/**
+	 * Drop inbound asks whose asker session is no longer live. An ask whose sender process is
+	 * gone can never be answered, so it must not keep alerting the recipient at every turn.
+	 */
+	function pruneGoneAskers(): void {
+		const peers = readPeers();
+		if (!peers.ok) return;
+		const live = new Set(peers.peers.map((peer) => peer.id));
+		const dropped = ledger.pruneInbound((ask) => !live.has(ask.from));
+		for (const ask of dropped) report("asker-gone", `${ask.id} from ${ask.from}`);
+	}
+
 	/** The label a peer is shown under: its session name, or the head of its id. */
 	function senderLabel(id: string): string {
 		const peers = readPeers();
@@ -462,7 +474,20 @@ function wire(pi: ExtensionAPI): void {
 		const peers = readPeers();
 		if (!peers.ok) return transportRefusal(peers.reason);
 		const target = resolveTarget(to, peers.peers);
-		if (!target.ok) return refusal(target.reason, { reason: "no-target" });
+		if (!target.ok) {
+			const answerTo = action === "send" ? params.answerTo?.trim() || undefined : undefined;
+			if (answerTo) {
+				const stale = ledger.peekInbound(answerTo);
+				if (stale && !peers.peers.some((peer) => peer.id === stale.from)) {
+					ledger.resolveInbound(answerTo);
+					return refusal(
+						`the ask ${answerTo} was dismissed because the session that asked it (${stale.from.slice(0, 8)}) is gone — the reply to "${to}" was not delivered`,
+						{ reason: "asker-gone", answerTo },
+					);
+				}
+			}
+			return refusal(target.reason, { reason: "no-target" });
+		}
 		if (target.peer.id === selfId) {
 			return refusal(
 				"that target is this session — a message to yourself would arrive as your own turn",
@@ -669,7 +694,10 @@ function wire(pi: ExtensionAPI): void {
 				sessionId,
 				onEnvelope: handleEnvelope,
 				report: (event) => report(event.kind, event.detail),
-				expire: (now) => ledger.expire(now),
+				expire: (now) => {
+					ledger.expire(now);
+					pruneGoneAskers();
+				},
 			});
 		} catch (error) {
 			report("session-start-failed", messageOf(error));
@@ -688,6 +716,7 @@ function wire(pi: ExtensionAPI): void {
 	 */
 	pi.on("turn_end", () => {
 		try {
+			pruneGoneAskers();
 			const outstanding = ledger.outstandingInbound();
 			if (outstanding.length === 0) return;
 			const named = outstanding

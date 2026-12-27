@@ -590,7 +590,79 @@ async function driver(): Promise<void> {
 			noOne.text.split("\n")[0] ?? "",
 		);
 
-		for (const peer of [a, b, c]) await peer.request("shutdown");
+		console.log("the tool: an ask whose asker is gone");
+		const doomed = c.request<ToolAnswer>(
+			"tool",
+			{ action: "ask", to: "bbbb", message: "are you there?" },
+			30000,
+		);
+		void doomed.catch(() => {});
+		const secondAsk = await waitFor<SentRecord | null>(
+			"the second ask at peer b",
+			async () => {
+				const received = await b.request<{ sent: SentRecord[] }>("received");
+				return (
+					received.sent.find(
+						(entry) => entry.customType === "ipc_ask" && entry.content.includes(c.sessionId),
+					) ?? null
+				);
+			},
+			8000,
+		).catch(() => null);
+		check(
+			"a second ask from a live asker reaches its target",
+			secondAsk !== null,
+			secondAsk ? secondAsk.content.split("\n")[0] : "no second ask reached peer b",
+		);
+		const doomedHandle = secondAsk
+			? (/answerTo: "([^"]+)"/.exec(secondAsk.content)?.[1] ?? "")
+			: "";
+		await b.request("turnEnd");
+		const beforeKill = await b.request<{ sent: SentRecord[] }>("received");
+		check(
+			"the live asker's ask is named in the turn-end reminder",
+			beforeKill.sent.at(-1)?.customType === "ipc_pending_asks" &&
+				beforeKill.sent.at(-1)?.content.includes(doomedHandle),
+			beforeKill.sent.at(-1)?.content ?? "",
+		);
+		c.kill();
+		await new Promise((resolve) => setTimeout(resolve, 900));
+		const beforeSilent = (await b.request<{ sent: SentRecord[] }>("received")).sent;
+		const remindersBefore = beforeSilent.filter(
+			(entry) => entry.customType === "ipc_pending_asks",
+		).length;
+		await b.request("turnEnd");
+		const afterSilent = (await b.request<{ sent: SentRecord[] }>("received")).sent;
+		check(
+			"an ask whose asker was killed is dismissed and no longer reminded",
+			afterSilent.length === beforeSilent.length &&
+				afterSilent.filter((entry) => entry.customType === "ipc_pending_asks").length ===
+					remindersBefore,
+			`${beforeSilent.length} message(s) before, ${afterSilent.length} after, ` +
+				`${afterSilent.filter((entry) => entry.customType === "ipc_pending_asks").length} reminder(s)`,
+		);
+		const lateReply = await b.request<ToolAnswer>("tool", {
+			action: "send",
+			to: c.sessionId,
+			message: "late answer",
+			answerTo: doomedHandle,
+		});
+		check(
+			"an answer to a dead asker is refused by name, never an empty success",
+			lateReply.details?.ok === false &&
+				(lateReply.text.includes("is gone") || lateReply.text.includes("no live session")),
+			lateReply.text.split("\n")[0] ?? "",
+		);
+		await b.request("turnEnd");
+		const afterLate = (await b.request<{ sent: SentRecord[] }>("received")).sent;
+		check(
+			"a refused reply to a dead asker re-raises no reminder",
+			afterLate.filter((entry) => entry.customType === "ipc_pending_asks").length ===
+				remindersBefore,
+			`${afterLate.filter((entry) => entry.customType === "ipc_pending_asks").length} reminder(s)`,
+		);
+
+		for (const peer of [a, b]) await peer.request("shutdown");
 		await new Promise((resolve) => setTimeout(resolve, 300));
 
 		console.log("the diagnostics the run wrote");

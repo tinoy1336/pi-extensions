@@ -38,8 +38,10 @@ exact name; a target that could be more than one session is refused with the can
 ask prints the handle that answers it — only an ask carries one, so a message or broadcast is never
 answered with `answerTo` — and a handle that matches no waiting ask delivers its text as an ordinary
 message rather than dropping it. An ask left unanswered is named in one line at the end of
-the turn — there is no `pending` action to poll. `PI_IPC_ASK_TIMEOUT_MS` sets the ask timeout
-(default 600000 ms).
+the turn — there is no `pending` action to poll — while its asker is still a live session. An
+ask whose asker session has exited is dismissed automatically and never reminded again, and a
+reply addressed to that vanished asker is refused naming the gone session rather than
+reported as delivered. `PI_IPC_ASK_TIMEOUT_MS` sets the ask timeout (default 600000 ms).
 
 ## Works better with
 

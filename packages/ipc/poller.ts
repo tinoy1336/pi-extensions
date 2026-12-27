@@ -35,8 +35,12 @@ export interface AskLedger {
 	noteInbound(envelope: IpcEnvelope): void;
 	/** Drop the inbound ask an answer names; `null` when the handle is stale. */
 	resolveInbound(askId: string): InboundAsk | null;
+	/** Look up an inbound ask without consuming it; `null` when the handle is unknown. */
+	peekInbound(askId: string): InboundAsk | null;
 	/** Every inbound ask still unanswered, oldest first. */
 	outstandingInbound(): InboundAsk[];
+	/** Drop every inbound ask the predicate selects, oldest first; returns what was dropped. */
+	pruneInbound(drop: (ask: InboundAsk) => boolean): InboundAsk[];
 	/** Wait for the answer to `askId`, or for its deadline or the tool call's abort. */
 	awaitAnswer(askId: string, timeoutMs: number, signal?: AbortSignal): Promise<AskOutcome>;
 	/** Complete the waiting ask an answer names; false when no ask is waiting on it. */
@@ -77,8 +81,20 @@ export function createAskLedger(): AskLedger {
 			return found;
 		},
 
+		peekInbound(askId) {
+			return inbound.get(askId) ?? null;
+		},
+
 		outstandingInbound() {
 			return [...inbound.values()].sort((left, right) => left.at.localeCompare(right.at));
+		},
+
+		pruneInbound(drop) {
+			const dropped = [...inbound.values()]
+				.sort((left, right) => left.at.localeCompare(right.at))
+				.filter(drop);
+			for (const ask of dropped) inbound.delete(ask.id);
+			return dropped;
 		},
 
 		awaitAnswer(askId, timeoutMs, signal) {
