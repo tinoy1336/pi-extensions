@@ -1,3 +1,9 @@
+## [0.9.0](https://github.com/tinoy1336/pi-extensions/compare/fleet-v0.8.0...fleet-v0.9.0) (2026-12-27)
+
+### Features
+
+* **fleet:** add runtime cost figures to warm-reuse hints ([f5cc868](https://github.com/tinoy1336/pi-extensions/commit/f5cc868ca23b73bb7a8cd8761aca2b90936036be))
+
 ## [0.8.0](https://github.com/tinoy1336/pi-extensions/compare/fleet-v0.7.1...fleet-v0.8.0) (2026-12-27)
 
 ### Features
