@@ -1,3 +1,9 @@
+## [0.1.3](https://github.com/tinoy1336/pi-extensions/compare/ipc-v0.1.2...ipc-v0.1.3) (2026-12-27)
+
+### Bug Fixes
+
+* **ipc:** dismiss inbound asks whose asker session is gone ([3a7e835](https://github.com/tinoy1336/pi-extensions/commit/3a7e835f0ed8b82a8e1f3d341aaaa31ded29f2e5))
+
 ## [0.1.2](https://github.com/tinoy1336/pi-extensions/compare/ipc-v0.1.1...ipc-v0.1.2) (2026-10-03)
 
 ### Bug Fixes

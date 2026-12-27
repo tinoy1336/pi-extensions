@@ -1,6 +1,6 @@
 {
 	"name": "@tinoy/pi-ipc",
-	"version": "0.1.2",
+	"version": "0.1.3",
 	"description": "Talk to other pi sessions on this machine: list peers, send, ask and wait, or broadcast.",
 	"license": "MIT",
 	"repository": {
