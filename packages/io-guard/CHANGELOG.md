@@ -1,3 +1,9 @@
+## [0.3.2](https://github.com/tinoy1336/pi-extensions/compare/io-guard-v0.3.1...io-guard-v0.3.2) (2026-12-27)
+
+### Bug Fixes
+
+* **io-guard:** stop self-parking and surface parked outcomes ([7e8cf68](https://github.com/tinoy1336/pi-extensions/commit/7e8cf68eee81d1d8089d6fd105628043c7f7090b))
+
 ## [0.3.1](https://github.com/tinoy1336/pi-extensions/compare/io-guard-v0.3.0...io-guard-v0.3.1) (2026-12-11)
 
 ### Bug Fixes
