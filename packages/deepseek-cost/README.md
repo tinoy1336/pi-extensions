@@ -27,6 +27,9 @@ dropped (`2d`, `5h`, `1m`) and seconds stand alone under a minute. The label is 
 from the repository root pins every shape and that ceiling (the rig is a checkout gate and is not part
 of the published payload).
 
+The total includes each subagent child session file and follows a handoff or fork session's
+`parentSession` lineage, counting shared forked entries once.
+
 ## Registers
 
 no tool

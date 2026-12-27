@@ -52,7 +52,7 @@ verdict of its own: a run that exits `0` having graded nothing is `MATRIX VACUOU
 
 ## The check surfaces
 
-`scripts/check-probes.sh` holds the list of 35 probes and runs each with
+`scripts/check-probes.sh` holds the list of 41 probes and runs each with
 `node --experimental-strip-types` under `timeout` with `PROBE_TIMEOUT` (default 120
 seconds). The header checks `node` (>= 22.6), `timeout`, and the listed probes, then runs
 the list in order. A probe:
@@ -70,7 +70,7 @@ probe file that was never listed, so an unlisted probe simply never runs.
 
 Packages with no probe are named in that script's header with what they would need:
 `sudo-approve` (a live approval window and root), `todo-parent` (a live parent run and the
-rpiv-todo reducer); `deepseek-cost` has a rig instead. Parts of probed packages are also
+rpiv-todo reducer); `deepseek-cost` has a probe for pricing and a rig for the footer labels. Parts of probed packages are also
 named there: `nf`'s `sheet` branch needs `python3`, Pillow and a Nerd Font file, and
 `probe`'s compositor branch needs a running compositor, so only their other branches run.
 

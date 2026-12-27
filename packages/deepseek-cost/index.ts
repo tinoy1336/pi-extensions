@@ -42,8 +42,8 @@
  */
 
 import type { Dirent } from "node:fs";
-import { closeSync, openSync, readdirSync, readSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { closeSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
+import { basename, join, resolve, sep } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { hookLog } from "@tinoy/pi-ext-lib";
 import { liveTariff, loadTariff, type TariffTable, type Window } from "@tinoy/pi-tariff";
@@ -203,13 +203,142 @@ const isDeepseekFlash = (model: unknown): boolean => {
 	return /deepseek-flash/i.test(id);
 };
 
+interface SessionEntryLike {
+	type?: string;
+	id?: string;
+	message?: {
+		role?: string;
+		model?: string;
+		provider?: string;
+		timestamp?: number;
+		usage?: Usage;
+	};
+}
+
+interface SessionHeaderLike {
+	type?: string;
+	parentSession?: unknown;
+}
+
+/** The longest handoff/fork predecessor chain walked on session_start. */
+const MAX_LINEAGE_DEPTH = 8;
+
+/** Bytes read from a session file to find its header line. */
+const HEADER_READ_BYTES = 2048;
+
+function sessionStem(sessionFile: string): string {
+	return sessionFile.endsWith(".jsonl") ? sessionFile.slice(0, -".jsonl".length) : sessionFile;
+}
+
+function readSessionHeader(file: string): SessionHeaderLike | null {
+	let fd: number | null = null;
+	try {
+		fd = openSync(file, "r");
+		const buf = Buffer.alloc(HEADER_READ_BYTES);
+		const read = readSync(fd, buf, 0, buf.length, 0);
+		const first = buf.subarray(0, read).toString("utf8").split("\n", 1)[0] ?? "";
+		if (!first.trim()) return null;
+		const parsed = JSON.parse(first) as SessionHeaderLike;
+		return parsed?.type === "session" ? parsed : null;
+	} catch {
+		return null;
+	} finally {
+		if (fd !== null) closeSync(fd);
+	}
+}
+
+function readSessionEntries(file: string): SessionEntryLike[] {
+	let text: string;
+	try {
+		text = readFileSync(file, "utf8");
+	} catch {
+		return [];
+	}
+	const entries: SessionEntryLike[] = [];
+	for (const line of text.split("\n")) {
+		if (!line.trim()) continue;
+		try {
+			const parsed = JSON.parse(line) as SessionEntryLike;
+			if (parsed?.type === "session") continue;
+			entries.push(parsed);
+		} catch {
+			/* a corrupt line is skipped, never fatal */
+		}
+	}
+	return entries;
+}
+
+function sessionParent(
+	file: string,
+	isCurrent: boolean,
+	sm: { getHeader?: () => SessionHeaderLike | null } | undefined,
+): string | null {
+	if (isCurrent) {
+		try {
+			const header = sm?.getHeader?.();
+			if (typeof header?.parentSession === "string" && header.parentSession.trim())
+				return header.parentSession;
+		} catch {
+			/* fall back to the persisted header */
+		}
+	}
+	const header = readSessionHeader(file);
+	return typeof header?.parentSession === "string" && header.parentSession.trim()
+		? header.parentSession
+		: null;
+}
+
+/** True when `file` is a pi-subagents child stored under `parent`'s session dir. */
+function isSubagentChildSession(file: string, parent: string): boolean {
+	const resolvedFile = resolve(file);
+	const stem = resolve(sessionStem(parent));
+	return resolvedFile.startsWith(stem + sep) && basename(resolvedFile) === "session.jsonl";
+}
+
 /**
- * The child session files of a parent session.
+ * The session file plus its handoff/fork predecessors, newest first. A
+ * pi-subagents child session's `parentSession` header names its launching
+ * session, not a predecessor chain to fold into the child's own footer, so the
+ * walk stops at that edge.
+ */
+function lineageSessionFiles(currentFile: string | null, currentParent: string | null): string[] {
+	const files: string[] = [];
+	const seen = new Set<string>();
+	if (!currentFile) return files;
+	const push = (file: string): void => {
+		seen.add(resolve(file));
+		files.push(file);
+	};
+	push(currentFile);
+	let parent = currentParent;
+	if (parent && isSubagentChildSession(currentFile, parent)) return files;
+	while (parent && files.length < MAX_LINEAGE_DEPTH) {
+		const parentFile = parent;
+		if (seen.has(resolve(parentFile))) break;
+		push(parentFile);
+		const grandParent = sessionParent(parentFile, false, undefined);
+		if (!grandParent || isSubagentChildSession(parentFile, grandParent)) break;
+		parent = grandParent;
+	}
+	return files;
+}
+
+/** A stable identity for one restored message, shared by forked copies. */
+function sessionEntryIdentity(entry: SessionEntryLike): string {
+	if (typeof entry.id === "string" && entry.id) return `id:${entry.id}`;
+	const m = entry.message;
+	return `msg:${m?.timestamp ?? ""}:${m?.provider ?? ""}:${m?.model ?? ""}:${m?.usage?.input ?? 0}:${m?.usage?.output ?? 0}:${m?.usage?.cacheRead ?? 0}:${m?.usage?.cacheWrite ?? 0}`;
+}
+
+/**
+ * The child session files under any lineage session's stem directory.
  *
  * pi-subagents persists each child as
  * `<parent session file without .jsonl>/<childRunId>/run-<n>/session.jsonl`
  * (a resumed child appends a new `run-<n>` dir). Nested children would sit under
- * their own parent's session dir, so the walk descends a few levels.
+ * their own parent's session dir, so the walk descends a few levels. Inherited
+ * session roots are scanned too, so a handoff successor keeps counting adopted
+ * workers' child sessions.
  *
  * Unusable alternatives: the async run receipts pi-subagents writes per run
  * (status.json, events.jsonl, recovery-descriptor.json, subagent-log) record a
@@ -217,9 +346,9 @@ const isDeepseekFlash = (model: unknown): boolean => {
  * be applied to them — and a launch ledger records a spawned process with a
  * session path but nothing priceable.
  */
-function childSessionFiles(sessionFile: string): string[] {
-	const dir = sessionFile.endsWith(".jsonl") ? sessionFile.slice(0, -".jsonl".length) : sessionFile;
+function childSessionFiles(sessionFiles: string[]): string[] {
 	const found: string[] = [];
+	const seen = new Set<string>();
 	const walk = (at: string, depth: number): void => {
 		if (depth > CHILD_SCAN_DEPTH) return;
 		let entries: Dirent[];
@@ -231,10 +360,15 @@ function childSessionFiles(sessionFile: string): string[] {
 		for (const entry of entries) {
 			const full = join(at, entry.name);
 			if (entry.isDirectory()) walk(full, depth + 1);
-			else if (entry.name === "session.jsonl") found.push(full);
+			else if (entry.name === "session.jsonl") {
+				const key = resolve(full);
+				if (seen.has(key)) continue;
+				seen.add(key);
+				found.push(full);
+			}
 		}
 	};
-	walk(dir, 0);
+	for (const sessionFile of sessionFiles) walk(sessionStem(sessionFile), 0);
 	return found;
 }
 
@@ -437,6 +571,7 @@ export default function (pi: ExtensionAPI): void {
 	 *  keeps a replayed restored message out of the live pricing path. */
 	const seededMessages = new Set<number>();
 	let sessionFile: string | null = null;
+	let childRoots: string[] = [];
 	let scanTimer: ReturnType<typeof setInterval> | null = null;
 	let footUi: FootUi | null = null;
 	/** The previous assistant request of THIS session — the baseline pi's own
@@ -613,8 +748,8 @@ export default function (pi: ExtensionAPI): void {
 	 *  or partial child file must not disturb the footer or the turn. */
 	const scanSubagents = (): void => {
 		try {
-			if (!sessionFile) return;
-			for (const file of childSessionFiles(sessionFile)) {
+			if (childRoots.length === 0) return;
+			for (const file of childSessionFiles(childRoots)) {
 				try {
 					priceChildFile(file);
 				} catch {
@@ -671,7 +806,7 @@ export default function (pi: ExtensionAPI): void {
 		}
 	});
 
-	pi.on("session_start", (_event, ctx) => {
+	pi.on("session_start", (event, ctx) => {
 		attachCacheMissSuppression(ctx as { ui?: unknown; mode?: string });
 		totalCny = 0;
 		totalUsd = 0;
@@ -681,43 +816,65 @@ export default function (pi: ExtensionAPI): void {
 		subUsd = 0;
 		subMessages = 0;
 		childFiles.clear();
+		childRoots = [];
 		seededMessages.clear();
 		if (ctx?.ui) footUi = ctx.ui as FootUi;
 		const sm = (
 			ctx as {
 				sessionManager?: {
 					getSessionFile?: () => string | null;
-					getEntries?: () => Array<{
-						type?: string;
-						message?: {
-							role?: string;
-							model?: string;
-							provider?: string;
-							timestamp?: number;
-							usage?: Usage;
-						};
-					}>;
+					getHeader?: () => SessionHeaderLike | null;
+					getEntries?: () => SessionEntryLike[];
 				};
 			}
 		)?.sessionManager;
 		sessionFile = sm?.getSessionFile?.() ?? null;
+		let currentParent = sessionFile ? sessionParent(sessionFile, true, sm) : null;
+		// An in-process handoff/new may carry the predecessor only in the event,
+		// before the successor session file exists to hold a parentSession header.
+		if (!currentParent && (event?.reason === "new" || event?.reason === "fork")) {
+			const previous = (event as { previousSessionFile?: unknown }).previousSessionFile;
+			if (typeof previous === "string" && previous.trim()) currentParent = previous;
+		}
+		const lineage = lineageSessionFiles(sessionFile, currentParent);
+		childRoots = lineage.map(sessionStem);
 		// A resumed session reopens with its whole transcript, and pi restores its
 		// own totals from the entries — so this extension's are restored the same
 		// way: every restored assistant message is priced ONCE here, at its own
 		// timestamp, and its timestamp is recorded as the boundary that keeps a
-		// replay out of the live path. This is the ONLY place history is priced;
-		// the tick and message_end price only what arrives after the seed. The same
-		// walk seeds the cache-miss baseline (pi does the same when it rebuilds its
-		// own miss list for a resumed session).
+		// replay out of the live path. Handoff successors fold their predecessor
+		// lineage in the same walk, deduping copied forked entries by message id.
+		// This is the ONLY place history is priced; the tick and message_end price
+		// only what arrives after the seed. The same walk seeds the cache-miss
+		// baseline (pi does the same when it rebuilds its own miss list).
 		prevRequest = null;
 		try {
-			for (const entry of sm?.getEntries?.() ?? []) {
+			const currentEntries =
+				sm?.getEntries?.() ?? (sessionFile ? readSessionEntries(sessionFile) : []);
+			const ancestors = lineage.slice(sessionFile ? 1 : 0).reverse();
+			const seeded: Array<{ entry: SessionEntryLike; current: boolean }> = [];
+			for (const file of ancestors)
+				for (const entry of readSessionEntries(file)) seeded.push({ entry, current: false });
+			for (const entry of currentEntries) seeded.push({ entry, current: true });
+			const seenEntries = new Set<string>();
+			for (const { entry, current } of seeded) {
 				const m = entry?.message;
 				if (entry?.type !== "message" || m?.role !== "assistant" || !m.usage) continue;
 				const input = m.usage.input ?? 0;
 				const cacheRead = m.usage.cacheRead ?? 0;
 				const cacheWrite = m.usage.cacheWrite ?? 0;
-				if (isDeepseekFlash(m.model)) {
+				const flash = isDeepseekFlash(m.model);
+				if (current && flash && m.timestamp) seededMessages.add(m.timestamp);
+				prevRequest = {
+					promptTokens: input + cacheRead + cacheWrite,
+					modelKey: `${m.provider ?? ""}/${m.model ?? ""}`,
+					timestamp: m.timestamp ?? 0,
+					reportedCache: cacheRead + cacheWrite > 0,
+				};
+				const identity = sessionEntryIdentity(entry);
+				if (seenEntries.has(identity)) continue;
+				seenEntries.add(identity);
+				if (flash) {
 					const at = m.timestamp ? new Date(m.timestamp) : new Date();
 					totalCny += costOf(m.usage, at, table.cny);
 					totalUsd += costOfUsd(m.usage, at, table.usd);
@@ -725,14 +882,7 @@ export default function (pi: ExtensionAPI): void {
 					if (at.getTime() >= lastPricedMs) {
 						lastPricedMs = at.getTime();
 					}
-					if (m.timestamp) seededMessages.add(m.timestamp);
 				}
-				prevRequest = {
-					promptTokens: input + cacheRead + cacheWrite,
-					modelKey: `${m.provider ?? ""}/${m.model ?? ""}`,
-					timestamp: m.timestamp ?? 0,
-					reportedCache: cacheRead + cacheWrite > 0,
-				};
 			}
 		} catch {
 			/* a session without a readable entry list starts empty, like a fresh one */
@@ -740,12 +890,14 @@ export default function (pi: ExtensionAPI): void {
 		// A child can run for minutes while the parent waits: re-price on a slow
 		// tick so its usage reaches the footer without a parent message.
 		if (scanTimer) clearInterval(scanTimer);
-		scanTimer = sessionFile
+		scanTimer = childRoots.length
 			? setInterval(() => {
 					scanSubagents();
 					renderWith(footUi);
 				}, SUBAGENT_SCAN_MS)
 			: null;
+		scanSubagents();
+		render(ctx as never);
 	});
 
 	pi.on("session_shutdown", (_event, ctx) => {

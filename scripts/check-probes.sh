@@ -18,7 +18,7 @@
 # package defect.
 #
 # NOT RUN HERE, each because another job already owns it:
-#   packages/deepseek-cost/rig/harness.ts  — the cost rig; CI job `cost-rig`
+#   packages/deepseek-cost/rig/harness.ts  — the footer label rig; CI job `cost-rig`
 #                                            (`bash packages/deepseek-cost/rig/run.sh`)
 #   test-rigs/canon-prefix/harness.ts      — the prompt rig; CI job `canon-rig`
 #                                            (`bash test-rigs/canon-prefix/ci.sh`)
@@ -71,6 +71,7 @@ PROBES=(
 	packages/child-request-dump/index.probe.ts
 	packages/cli-keys/index.probe.ts
 	packages/command-guard/command-guard.probe.ts
+	packages/deepseek-cost/index.probe.ts
 	packages/desktop-notify/index.probe.ts
 	packages/drift-anchor/index.probe.ts
 	packages/ext-lib/src/ipc.probe.ts
