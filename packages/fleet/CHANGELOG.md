@@ -1,3 +1,9 @@
+## [0.7.1](https://github.com/tinoy1336/pi-extensions/compare/fleet-v0.7.0...fleet-v0.7.1) (2026-12-27)
+
+### Bug Fixes
+
+* **fleet:** drop retired subagent_supervisor from foreman tool set ([8e95cc7](https://github.com/tinoy1336/pi-extensions/commit/8e95cc783b3c5d496f9c10e4b112fe266a8b9bea))
+
 ## [0.7.0](https://github.com/tinoy1336/pi-extensions/compare/fleet-v0.6.0...fleet-v0.7.0) (2026-12-27)
 
 ### Features
