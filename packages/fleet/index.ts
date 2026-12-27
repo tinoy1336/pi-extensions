@@ -56,6 +56,7 @@ import {
 } from "./predicates.ts";
 import { releaseClaim, releaseSettledClaim } from "./release.ts";
 import * as retire from "./retire.ts";
+import * as reuse from "./reuse.ts";
 import * as roster from "./roster.ts";
 import {
 	DEFAULT_LIMIT,
@@ -477,6 +478,135 @@ export default function (pi: ExtensionAPI): void {
 			message,
 		});
 
+	/** Warm-reuse advice for one settled worker; null when the tariff table is unreadable. */
+	function warmAdviceFor(
+		worker: string,
+		taskText: string,
+		contextTokens: number | null,
+		idleMs: number | null,
+		contextLimit: number | null,
+	): reuse.WarmReuseAdvice | null {
+		const price = reuse.houseReusePrice();
+		if (!price.ok) return null;
+		return reuse.warmReuseAdvice({
+			worker,
+			W: contextTokens,
+			idleMs,
+			taskText,
+			contextLimit,
+			entries: reuse.loadFreshBaseline(),
+			price: price.price,
+			nowMs: Date.now(),
+		});
+	}
+
+	function logWarmAdvice(advice: reuse.WarmReuseAdvice, forced = false, outcome?: string): void {
+		reuse.appendWarmAdviceLog({
+			at: Date.now(),
+			worker: advice.worker,
+			verdict: advice.verdict,
+			reason: advice.reason,
+			contextTokens: advice.contextTokens,
+			idleMs: advice.idleMs,
+			expectedFreshCny: advice.expectedFreshCny,
+			thresholdCny: advice.thresholdCny,
+			score: advice.score,
+			neighbours: advice.neighbours,
+			fallback: advice.fallback,
+			...(forced ? { forced: true } : {}),
+			...(outcome ? { outcome } : {}),
+		});
+	}
+
+	function completionWarmAdviceLine(w: roster.Worker): string {
+		const usage = workerUsage(w.runIds);
+		const advice = warmAdviceFor(
+			w.name,
+			w.scope,
+			usage?.window ?? usage?.windowPeak ?? null,
+			0,
+			usage?.contextLimit ?? null,
+		);
+		if (!advice || advice.contextTokens === null) return "";
+		if (advice.contextTokens <= reuse.WARM_FLOOR_TOKENS && advice.verdict !== "fresh") return "";
+		logWarmAdvice(advice, false, "completion-notice");
+		return `\nWarm reuse: ${reuse.adviceLine(advice)}`;
+	}
+
+	function warmReuseCandidatesForItem(
+		sessionId: string,
+		taskText: string,
+	): Array<Record<string, unknown>> {
+		const price = reuse.houseReusePrice();
+		if (!price.ok) return [];
+		const entries = reuse.loadFreshBaseline();
+		const taskVec = reuse.taskVector(taskText);
+		const out: Array<Record<string, unknown>> = [];
+		for (const w of roster.load(sessionId).crew) {
+			if (
+				w.state === "live" ||
+				w.state === "retired" ||
+				w.state === "retiring" ||
+				w.state === "handed-off"
+			)
+				continue;
+			const usage = workerUsage(w.runIds);
+			const W = usage?.window ?? usage?.windowPeak ?? null;
+			if (typeof W !== "number" || W <= reuse.WARM_FLOOR_TOKENS) continue;
+			const sim = reuse.cosine(taskVec, reuse.taskVector(w.scope));
+			if (sim < reuse.NEIGHBOR_MIN_SIM) continue;
+			const idleMs =
+				typeof w.lastActivityAt === "number" ? Math.max(0, Date.now() - w.lastActivityAt) : null;
+			const advice = reuse.warmReuseAdvice({
+				worker: w.name,
+				W,
+				idleMs,
+				taskText,
+				contextLimit: usage?.contextLimit ?? null,
+				entries,
+				price: price.price,
+				nowMs: Date.now(),
+			});
+			out.push({
+				worker: w.name,
+				state: w.state,
+				scope: w.scope,
+				scopeSimilarity: Number(sim.toFixed(3)),
+				verdict: advice.verdict,
+				score: advice.score,
+				contextTokens: advice.contextTokens,
+				expectedFreshCny: advice.expectedFreshCny,
+				thresholdCny: advice.thresholdCny,
+				advice: reuse.adviceLine(advice),
+			});
+		}
+		out.sort((a, b) => Number(b.scopeSimilarity) - Number(a.scopeSimilarity));
+		return out.slice(0, 3);
+	}
+
+	function warmAdviceField(
+		advice: reuse.WarmReuseAdvice | null,
+		forced = false,
+	): Record<string, unknown> {
+		if (!advice) return {};
+		return {
+			warmAdvice: {
+				verdict: advice.verdict,
+				reason: advice.reason,
+				contextTokens: advice.contextTokens,
+				idleMs: advice.idleMs,
+				expectedFreshCny: advice.expectedFreshCny,
+				thresholdCny: advice.thresholdCny,
+				expectedSavingCny: advice.expectedSavingCny,
+				score: advice.score,
+				neighbours: advice.neighbours,
+				fallback: advice.fallback,
+				...(forced ? { forced: true } : {}),
+				text: reuse.adviceLine(advice),
+			},
+		};
+	}
+
 	async function statusRows(): Promise<RunRow[]> {
 		const r = await rpc(pi, "status", {});
 		const rows = r.ok ? normalizeRuns(r.data) : [];
@@ -748,6 +878,16 @@ export default function (pi: ExtensionAPI): void {
 				const contextFill = usage?.window ?? null;
 				const contextLimit = usage?.contextLimit ?? null;
 				const last = row ? rowLastActivity(row) : null;
+				const reuseAdvice =
+					w.state === "live"
+						? null
+						: warmAdviceFor(
+								w.name,
+								w.scope,
+								contextFill,
+								last !== null ? Math.max(0, Date.now() - last) : null,
+								contextLimit,
+							);
 				const landings = landingsReport(w);
 				return {
 					name: w.name,
@@ -781,6 +921,7 @@ export default function (pi: ExtensionAPI): void {
 					exclusive: w.exclusive,
 					leases: activeLeases.filter((l) => l.worker === w.name).map((l) => l.token),
 					authored: w.authored,
+					...warmAdviceField(reuseAdvice),
 					...(w.reportPath ? { reportPath: w.reportPath } : {}),
 					// What the worker's LAST run left behind — state, end time and the two
 					// locations its own record carries — plus what settled after the handoff
@@ -830,6 +971,7 @@ export default function (pi: ExtensionAPI): void {
 						owns: c.owns,
 						exclusive: c.exclusive,
 						leases: c.leases,
+						...("warmAdvice" in c && c.warmAdvice ? { warmAdvice: c.warmAdvice } : {}),
 						...("reportPath" in c && c.reportPath ? { reportPath: c.reportPath } : {}),
 						...("failure" in c && c.failure ? { failure: c.failure } : {}),
 						nextLegalActions: c.nextLegalActions,
@@ -1253,11 +1395,21 @@ export default function (pi: ExtensionAPI): void {
 						? { artifact: args.artifact.trim() }
 						: {}),
 				});
-				return ok(json({ ok: true, action, op, item: items.renderItem(item) }), {
-					ok: true,
-					action,
-					item: item.id,
-				});
+				const candidates = warmReuseCandidatesForItem(session, `${scope}\n${text}`);
+				return ok(
+					json({
+						ok: true,
+						action,
+						op,
+						item: items.renderItem(item),
+						...(candidates.length ? { warmReuseCandidates: candidates } : {}),
+					}),
+					{
+						ok: true,
+						action,
+						item: item.id,
+					},
+				);
 			}
 			if (op === "update") {
 				const id = typeof args.item === "string" ? args.item.trim() : "";
@@ -2100,11 +2252,23 @@ export default function (pi: ExtensionAPI): void {
 			const bs = boardSession();
 			if (bs) openRows = await board.openRowsFor(bs, w.name);
 			const reportPath = reportPathFor(w, session);
+			const statusUsage = workerUsage(w.runIds);
+			const statusAdvice =
+				w.state === "live"
+					? null
+					: warmAdviceFor(
+							w.name,
+							w.scope,
+							statusUsage?.window ?? statusUsage?.windowPeak ?? null,
+							last !== null ? Math.max(0, now - last) : null,
+							statusUsage?.contextLimit ?? null,
+						);
 			const compact = {
 				name: w.name,
 				state: w.state,
 				runState: row?.state ?? rec?.state ?? null,
 				scope: w.scope,
+				...warmAdviceField(statusAdvice),
 				...(w.originalScope ? { originalScope: w.originalScope } : {}),
 				elapsedSeconds: Math.round(elapsedMs / 1000),
 				elapsed: human(elapsedMs),
@@ -2852,6 +3016,33 @@ export default function (pi: ExtensionAPI): void {
 					action,
 					`${w.name} idle ${human(verdict.measuredMs)} — outside the reuse window; its context is no longer warm. Hire a new worker for this scope, or retire ${w.name}.`,
 				);
+			const forceWarm = args.forceWarm === true;
+			const reuseUsage = workerUsage(w.runIds);
+			const reuseCarried = reuseUsage?.window ?? reuseUsage?.windowPeak ?? null;
+			const reuseIdleMs =
+				verdict.kind === "warm"
+					? verdict.measuredMs
+					: typeof w.lastActivityAt === "number"
+						? Math.max(0, Date.now() - w.lastActivityAt)
+						: null;
+			const advice = warmAdviceFor(
+				w.name,
+				`${scope}\n${task.text}`,
+				reuseCarried,
+				reuseIdleMs,
+				reuseUsage?.contextLimit ?? null,
+			);
+			if (advice && advice.verdict === "fresh" && !forceWarm) {
+				logWarmAdvice(advice, false, "refused");
+				hookLog("fleet", "warm-advice-refused", {
+					worker: w.name,
+					contextTokens: advice.contextTokens,
+					expectedFreshCny: advice.expectedFreshCny,
+					thresholdCny: advice.thresholdCny,
+				});
+				return refuse(action, reuse.adviceLine(advice));
+			}
+			if (advice) logWarmAdvice(advice, forceWarm);
 			// A settled warm worker may take a new scope label on reuse; a mid-run
 			// change is refused above with the scope left intact. The original is kept
 			// so roster/status can show both when they differ.
@@ -2965,6 +3156,7 @@ export default function (pi: ExtensionAPI): void {
 							}),
 					state: "live",
 					scope: w.scope,
+					...warmAdviceField(advice, forceWarm),
 					...(scopeChanged ? { previousScope } : {}),
 					...(w.originalScope ? { originalScope: w.originalScope } : {}),
 					reuse: {
@@ -3141,6 +3333,7 @@ export default function (pi: ExtensionAPI): void {
 			detail: Type.Optional(Type.Union(["summary", "full"].map((d) => Type.Literal(d)))),
 			closeRows: Type.Optional(Type.Boolean()),
 			direct: Type.Optional(Type.Boolean()),
+			forceWarm: Type.Optional(Type.Boolean()),
 			itemText: Type.Optional(Type.String()),
 			item: Type.Optional(Type.String()),
 			state: Type.Optional(
@@ -3311,6 +3504,12 @@ export default function (pi: ExtensionAPI): void {
 					Type.Boolean({
 						description:
 							"retire — skip the clock-out steer and settle the run through pi-subagents stop, releasing claims and leases.",
+					}),
+				),
+				forceWarm: Type.Optional(
+					Type.Boolean({
+						description:
+							"assign — reuse a settled worker even when the fleet advises a fresh hire; only when this item needs that worker's uncommitted state or exact claim. The refusal names the numbers and is logged as forced when overridden.",
 					}),
 				),
 				itemText: Type.Optional(
@@ -4019,7 +4218,7 @@ export default function (pi: ExtensionAPI): void {
 					pi.sendMessage(
 						{
 							customType: "fleet-complete",
-							content: completionNotice({
+							content: `${completionNotice({
 								name: w.name,
 								scope: w.scope,
 								outcome: "completed",
@@ -4029,7 +4228,7 @@ export default function (pi: ExtensionAPI): void {
 								reportPath: w.reportPath,
 								summary,
 								record,
-							}),
+							})}${completionWarmAdviceLine(w)}`,
 							display: true,
 						},
 						{ triggerTurn: false },
@@ -4070,7 +4269,7 @@ export default function (pi: ExtensionAPI): void {
 			pi.sendMessage(
 				{
 					customType: "fleet-failure",
-					content: failureNotice({
+					content: `${failureNotice({
 						name: w.name,
 						scope: w.scope,
 						outcome,
@@ -4081,7 +4280,7 @@ export default function (pi: ExtensionAPI): void {
 						exitState: p.state ?? outcome,
 						exitCode: p.exitCode ?? child?.exitCode,
 						processSignal: p.processSignal ?? child?.processSignal,
-					}),
+					})}${completionWarmAdviceLine(w)}`,
 					display: true,
 				},
 				{ triggerTurn: false },

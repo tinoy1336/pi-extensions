@@ -170,6 +170,27 @@ naming the current scope, and steering never widens or rebuilds a claim. A settl
 worker also needs an explicit `owns` declaration because its previous run's claim was
 released on settlement.
 
+**Warm reuse is advised against when a fresh hire is cheaper.** A warm revive re-sends the
+worker's whole context on every request, so a large-context worker can cost more to reuse
+than to replace. `assign` runs the warm-reuse advice before resuming: a worker whose
+context is at or above 75% of the model window, or above the 150k warm floor and either
+expected to be cheaper as a fresh hire (same-class past fresh-task costs weighted by brief
+similarity below the fitted miss-token threshold) or idle past the 30-minute cache
+breakpoint, is refused with the numbers and the next step (retire, then hire).
+`forceWarm: true` overrides the refusal only when the item needs that worker's uncommitted
+state or exact claim. Warm assigns carry a `warmAdvice` field, and `roster`/`status` show
+the same advice for settled workers. The foreman receives the score without asking: a
+completion notice (`fleet-complete`/`fleet-failure`) for a settled worker whose context is
+above the warm floor appends its warm-reuse line, and `items add` lists up to three matching
+settled workers under `warmReuseCandidates` with their verdict, `score` (expected fresh
+cost divided by the threshold, below 1 means fresh), context and advice line. Every
+assessment appends to
+`~/.local/pi/foreman/warm-advice-log.jsonl` for rescoring; the task-class fresh baseline
+lives at `~/.local/pi/foreman/fresh-baseline.json` and is built from the session store with
+`node --experimental-strip-types scripts/fresh-baseline.mjs`, falling back to measured
+per-class fresh costs when the file is absent. The advice reads the configured house
+tariff table; without one it emits no advice and the existing reuse check applies.
+
 **Terminal names are reusable.** A fresh `hire` under a name whose record is `retired`,
 `handed-off` or `not-resumable` revives that name: it replaces the old worker with a new
 process and fresh claims, and the old record moves to `superseded`. Live, idle and

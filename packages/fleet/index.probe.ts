@@ -7,7 +7,7 @@
  * scratch directory before the extension module is imported, so no live foreman
  * state, channel or desktop command is touched.
  */
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ioRoot, readClaim } from "@tinoy/pi-io-guard/claims.ts";
@@ -28,6 +28,20 @@ mkdirSync(join(process.env.PI_CODING_AGENT_DIR, "extensions/fleet"), { recursive
 writeFileSync(
 	join(process.env.PI_CODING_AGENT_DIR, "extensions/fleet/config.json"),
 	JSON.stringify({ reuseWindowSeconds: 3600 }),
+);
+process.env.PI_TARIFF_CONFIG = join(scratch, "tariff.json");
+writeFileSync(
+	process.env.PI_TARIFF_CONFIG,
+	JSON.stringify({
+		cny: {
+			valley: { cacheHit: 0.02, cacheMiss: 1.0, output: 4.0 },
+			peak: { cacheHit: 0.04, cacheMiss: 2.0, output: 8.0 },
+		},
+		usd: {
+			valley: { cacheHit: 0.003, cacheMiss: 0.15, output: 0.6 },
+			peak: { cacheHit: 0.006, cacheMiss: 0.3, output: 1.2 },
+		},
+	}),
 );
 const modeDir = join(process.env.HOME, ".local/pi/foreman/roster");
 mkdirSync(modeDir, { recursive: true });
@@ -610,6 +624,186 @@ try {
 			afterPartial.ok === false &&
 			String(afterPartial.message).includes("one fleet action per turn"),
 		String(afterPartial.message),
+	);
+
+	// ── warm-reuse advice ──
+	console.log("warm-reuse advice");
+	const foremanDir = join(process.env.HOME ?? scratch, ".local/pi/foreman");
+	mkdirSync(foremanDir, { recursive: true });
+	writeFileSync(
+		join(foremanDir, "fresh-baseline.json"),
+		JSON.stringify({
+			version: 1,
+			entries: [{ cls: "fix", terms: { fix: 1 }, cost: 0.1, at: Date.now() - 1000 }],
+		}),
+	);
+	const setupUsage = async (
+		name: string,
+		scope: string,
+		windowTokens: number,
+	): Promise<{ runId: string; session: string } | null> => {
+		const hired = await fleet({
+			action: "hire",
+			name,
+			scope,
+			task: [scope],
+			owns: [join(scratch, `${name}.ts`)],
+			exclusive: ["none"],
+		});
+		const runId = (hired.handle as { asyncRunId?: string } | undefined)?.asyncRunId ?? "";
+		if (!hired.ok || !runId) return null;
+		const session = join(scratch, `advice-${runId}.jsonl`);
+		writeFileSync(
+			session,
+			`${JSON.stringify({ message: { role: "assistant", content: [{ type: "text", text: "Done." }], usage: { input: windowTokens, cacheRead: 0, output: 10 } }, timestamp: new Date().toISOString() })}\n`,
+		);
+		const dir = join(
+			process.env.PI_SUBAGENTS_TEMP_ROOT ?? join(scratch, "subagents"),
+			"async-subagent-runs",
+			runId,
+		);
+		mkdirSync(dir, { recursive: true });
+		writeFileSync(
+			join(dir, "status.json"),
+			JSON.stringify({
+				totalTokens: {
+					input: windowTokens,
+					output: 10,
+					total: windowTokens + 10,
+					window: windowTokens,
+					windowPeak: windowTokens,
+				},
+				sessionFile: session,
+				steps: [{ contextLimit: 1_000_000 }],
+			}),
+		);
+		const row = rows.find((r) => r.id === runId);
+		if (row) {
+			row.state = "completed";
+			row.activity = { lastActivityAt: Date.now(), currentTool: undefined };
+		}
+		await trigger("subagent:async-complete", {
+			runId,
+			state: "completed",
+			success: true,
+			exitCode: 0,
+			summary: "done.",
+			results: [{ sessionFile: session, exitCode: 0 }],
+		});
+		return { runId, session };
+	};
+
+	const fay = await setupUsage("fay", "fix dock panel layout", 400_000);
+	check("advice fixture worker hired", fay !== null);
+	const fayStatus = await fleet({ action: "status", name: "fay" });
+	const fayAdvice = (fayStatus.worker as Record<string, unknown> | undefined)?.warmAdvice as
+		| Record<string, unknown>
+		| undefined;
+	check(
+		"status carries the fresh-hire advice for a large-context worker",
+		fayAdvice?.verdict === "fresh",
+		JSON.stringify(fayAdvice),
+	);
+	const fayComplete = messages.find(
+		(m) => m.customType === "fleet-complete" && String(m.content).includes("fay"),
+	);
+	check(
+		"the completion notice carries the warm-reuse advice for a large-context worker",
+		String(fayComplete?.content).includes("Warm reuse:") &&
+			String(fayComplete?.content).includes("FRESH"),
+		String(fayComplete?.content ?? "no fay completion notice"),
+	);
+	const fayItem = await fleet({
+		action: "items",
+		op: "add",
+		itemText: "fix dock panel layout",
+		scope: "fix dock panel layout",
+		owns: [join(scratch, "fay-item.ts")],
+		exclusive: ["none"],
+	});
+	const candidates = (fayItem.warmReuseCandidates ?? []) as Array<Record<string, unknown>>;
+	check(
+		"item intake carries warm-reuse candidate scores for matching settled workers",
+		candidates.some(
+			(c) =>
+				c.worker === "fay" &&
+				c.verdict === "fresh" &&
+				typeof c.score === "number" &&
+				Number(c.score) < 1,
+		),
+		JSON.stringify(candidates),
+	);
+	const fayAssign = await fleet({
+		action: "assign",
+		name: "fay",
+		scope: "fix dock panel layout v2",
+		task: ["fix dock panel layout"],
+		owns: [join(scratch, "fay2.ts")],
+		exclusive: ["none"],
+	});
+	check(
+		"assign refuses a fresh-advised reuse with the numbers and forceWarm guidance",
+		fayAssign.ok === false &&
+			String(fayAssign.message).includes("FRESH") &&
+			String(fayAssign.message).includes("forceWarm"),
+		String(fayAssign.message),
+	);
+	const fayForced = await fleet({
+		action: "assign",
+		name: "fay",
+		scope: "fix dock panel layout v2",
+		task: ["fix dock panel layout"],
+		owns: [join(scratch, "fay2.ts")],
+		exclusive: ["none"],
+		forceWarm: true,
+	});
+	const fayForcedAdvice = fayForced.warmAdvice as Record<string, unknown> | undefined;
+	check(
+		"forceWarm proceeds and records the forced fresh advice",
+		fayForced.ok === true &&
+			fayForcedAdvice?.forced === true &&
+			fayForcedAdvice?.verdict === "fresh",
+		JSON.stringify(fayForcedAdvice),
+	);
+
+	const gus = await setupUsage("gus", "fix dock panel layout", 80_000);
+	check("small-context fixture worker hired", gus !== null);
+	const gusStatus = await fleet({ action: "status", name: "gus" });
+	const gusAdvice = (gusStatus.worker as Record<string, unknown> | undefined)?.warmAdvice as
+		| Record<string, unknown>
+		| undefined;
+	check(
+		"small-context worker gets a warm verdict",
+		gusAdvice?.verdict === "warm",
+		JSON.stringify(gusAdvice),
+	);
+	const gusAssign = await fleet({
+		action: "assign",
+		name: "gus",
+		scope: "fix dock panel layout v2",
+		task: ["fix dock panel layout"],
+		owns: [join(scratch, "gus2.ts")],
+		exclusive: ["none"],
+	});
+	const gusAssignedAdvice = gusAssign.warmAdvice as Record<string, unknown> | undefined;
+	check(
+		"warm assign proceeds and carries the warm advice",
+		gusAssign.ok === true && gusAssignedAdvice?.verdict === "warm",
+		JSON.stringify(gusAssignedAdvice),
+	);
+	const adviceLog = join(foremanDir, "warm-advice-log.jsonl");
+	const logRows = existsSync(adviceLog)
+		? readFileSync(adviceLog, "utf8")
+				.trim()
+				.split("\n")
+				.map((l) => JSON.parse(l) as Record<string, unknown>)
+		: [];
+	check(
+		"every assessment is logged, including the refusal and the forced reuse",
+		logRows.some((r) => r.worker === "fay" && r.outcome === "refused") &&
+			logRows.some((r) => r.worker === "fay" && r.forced === true) &&
+			logRows.some((r) => r.worker === "gus"),
+		`${logRows.length} rows`,
 	);
 
 	console.log("");

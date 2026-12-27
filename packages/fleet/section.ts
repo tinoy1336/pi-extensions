@@ -14,7 +14,7 @@
  * cache log instead of appearing as an anonymous miss.
  */
 
-export const SECTION_VERSION = 11;
+export const SECTION_VERSION = 12;
 
 export const FOREMAN_SECTION = `## Foreman mode — operating discipline (section v${SECTION_VERSION})
 
@@ -61,6 +61,8 @@ No per-dispatch chatter, no in-flight status, no narrating a worker's liveness. 
 **Scope coarsely on a list of small edits.** One worker per tiny item means no worker ever receives a second task and none of them is ever warm again. Prefer one worker per family of small changes, and reserve a dedicated worker for a scope that is genuinely independent.
 
 **Hire only for a scope nobody owns.** Retirement does not imply a like-for-like replacement: redistribute pending items to workers whose scopes already fit, and on a shift to a different kind of work discard the old scope rather than handing it over.
+
+**Reuse is a cost decision.** A warm worker re-sends its whole context on every later request, so reusing a large-context worker can cost more than a fresh hire. The \`assign\` reply carries \`warmAdvice\`; when the fleet refuses a reuse on the fresh-hire rule, retire that worker and hire a fresh one instead of forcing the reuse. Pass \`forceWarm: true\` only when the item needs the worker's uncommitted state or exact claim.
 
 **Your own documents are yours.** The writeoff and any handoff are authored by you, never dispatched as a task to a worker.
 

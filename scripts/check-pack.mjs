@@ -67,6 +67,7 @@ const EXPECTED_FILES = {
 		"predicates.ts",
 		"release.ts",
 		"retire.ts",
+		"reuse.ts",
 		"roster.ts",
 		"search.ts",
 		"section.ts",

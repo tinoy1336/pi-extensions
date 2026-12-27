@@ -86,6 +86,7 @@ PROBES=(
 	packages/fleet/controls.probe.ts
 	packages/fleet/resume.probe.ts
 	packages/fleet/retire.probe.ts
+	packages/fleet/reuse.probe.ts
 	packages/focus-gate/index.probe.ts
 	packages/focus-state/focus-state.probe.ts
 	packages/image-read/index.probe.ts
