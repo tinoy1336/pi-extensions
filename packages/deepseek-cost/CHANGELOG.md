@@ -1,3 +1,9 @@
+## [0.3.2](https://github.com/tinoy1336/pi-extensions/compare/deepseek-cost-v0.3.1...deepseek-cost-v0.3.2) (2026-12-27)
+
+### Bug Fixes
+
+* **deepseek-cost:** fold handoff lineage into the footer total ([da215aa](https://github.com/tinoy1336/pi-extensions/commit/da215aa37b34983ec16019114e237f1345ed8088))
+
 ## [0.3.1](https://github.com/tinoy1336/pi-extensions/compare/deepseek-cost-v0.3.0...deepseek-cost-v0.3.1) (2026-10-09)
 
 ### Bug Fixes
