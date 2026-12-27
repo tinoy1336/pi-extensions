@@ -1,3 +1,9 @@
+## [0.8.0](https://github.com/tinoy1336/pi-extensions/compare/fleet-v0.7.1...fleet-v0.8.0) (2026-12-27)
+
+### Features
+
+* **fleet:** add warm-reuse advice for settled workers ([85e9b7c](https://github.com/tinoy1336/pi-extensions/commit/85e9b7c30f2462fad7db6de14760edc1d4c339ee))
+
 ## [0.7.1](https://github.com/tinoy1336/pi-extensions/compare/fleet-v0.7.0...fleet-v0.7.1) (2026-12-27)
 
 ### Bug Fixes
