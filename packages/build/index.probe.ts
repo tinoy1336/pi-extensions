@@ -16,19 +16,26 @@
  *
  * Cases: a clean run, a failing exit code, the extraction of error lines, the cap on how
  * many are shown, the tail shown when nothing matched, the roots line for a session with
- * no crew store, and the environment the child receives.
+ * no crew store, the environment the child receives, and the shared sccache directory
+ * staying outside a worker root that io-guard prunes on retirement.
  */
-import { existsSync, mkdtempSync, rmSync, unlinkSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join, relative } from "node:path";
 
 const scratch = mkdtempSync(join(tmpdir(), "pi-build-probe-"));
 process.env.HOME = scratch;
+process.env.XDG_CACHE_HOME = join(scratch, "xdg-cache");
 process.env.TMPDIR = scratch;
 // The tool strips this prefix from the child's environment; the child reports it back.
 process.env.PI_SUBAGENT = "1";
 
-const { default: build } = await import("./index.ts");
+const {
+	default: build,
+	buildEnvironment,
+	resolveBuildContext,
+	sharedSccacheDir,
+} = await import("./index.ts");
 
 let failures = 0;
 let checks = 0;
@@ -153,6 +160,92 @@ try {
 		"the rest of the environment is kept",
 		kept.text.includes(scratch),
 		kept.text.split("\n").slice(-1)[0],
+	);
+
+	console.log("crew roots, shared sccache and root pruning");
+	process.env.PI_SUBAGENT_CHILD = "1";
+	process.env.PI_SUBAGENT_EXTENSION_BINDINGS = JSON.stringify({
+		"fleet/1": { worker: "probe-build-worker", scope: "probe", owns: ["**"], exclusive: [] },
+	});
+	const crew = await resolveBuildContext();
+	if (!crew.roots || !crew.ioRoot) throw new Error("probe expected a crew build context");
+	const workerRoot = join(crew.ioRoot, "build", crew.roots.worker ?? "");
+	const inside = (parent: string, child: string): boolean => {
+		const rel = relative(parent, child);
+		return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+	};
+	const crewEnv = buildEnvironment(crew.roots);
+	const sharedCachePath = crewEnv.SCCACHE_DIR;
+	if (!sharedCachePath) throw new Error("probe expected a shared sccache directory");
+	const expectedSccache = join(scratch, "xdg-cache", "sccache");
+	check(
+		"a crew build keeps its private output, cache and temp roots",
+		crew.roots.crew &&
+			inside(workerRoot, crew.roots.output) &&
+			inside(workerRoot, crew.roots.cache) &&
+			inside(workerRoot, crew.roots.tmp),
+		workerRoot,
+	);
+	check(
+		"the build environment keeps private caches and temp inside the worker root",
+		crewEnv.CARGO_TARGET_DIR === crew.roots.output &&
+			crewEnv.XDG_CACHE_HOME === crew.roots.cache &&
+			crewEnv.CCACHE_DIR === join(crew.roots.cache, "ccache") &&
+			crewEnv.npm_config_cache === join(crew.roots.cache, "npm") &&
+			crewEnv.TMPDIR === crew.roots.tmp,
+	);
+	check(
+		"sccache points at the stable per-user cache, not the worker root",
+		crewEnv.SCCACHE_DIR === expectedSccache &&
+			sharedSccacheDir(process.env) === expectedSccache &&
+			!inside(workerRoot, crewEnv.SCCACHE_DIR) &&
+			!inside(crew.ioRoot, crewEnv.SCCACHE_DIR),
+		String(crewEnv.SCCACHE_DIR),
+	);
+	const otherRoots = {
+		output: join(crew.ioRoot, "build", "other-worker", "out"),
+		cache: join(crew.ioRoot, "build", "other-worker", "cache"),
+		tmp: join(crew.ioRoot, "build", "other-worker", "tmp"),
+		crew: true,
+		worker: "other-worker",
+	};
+	const otherEnv = buildEnvironment(otherRoots);
+	check(
+		"every worker's build environment names the same shared sccache directory",
+		otherEnv.SCCACHE_DIR === crewEnv.SCCACHE_DIR && otherEnv.TMPDIR === otherRoots.tmp,
+	);
+	const fallbackEnv = buildEnvironment(crew.roots, { HOME: join(scratch, "home") });
+	check(
+		"the shared sccache directory falls back to HOME/.cache when XDG_CACHE_HOME is unset",
+		fallbackEnv.SCCACHE_DIR === join(scratch, "home", ".cache", "sccache"),
+		String(fallbackEnv.SCCACHE_DIR),
+	);
+	mkdirSync(join(crew.roots.output, "prune-fixture"), { recursive: true });
+	writeFileSync(join(crew.roots.output, "prune-fixture", "blob.bin"), "x".repeat(1024));
+	mkdirSync(sharedCachePath, { recursive: true });
+	writeFileSync(join(sharedCachePath, "probe-marker"), "shared");
+	const { pruneBuildRoot } = await import("@tinoy/pi-io-guard/reap.ts");
+	const prunedBytes = pruneBuildRoot(crew.ioRoot, crew.roots.worker ?? "");
+	check(
+		"pruneBuildRoot removes the retired worker's build root",
+		prunedBytes >= 1024 && !existsSync(workerRoot),
+		`${prunedBytes} bytes`,
+	);
+	check(
+		"pruning a worker root leaves the shared sccache cache intact",
+		existsSync(join(sharedCachePath, "probe-marker")),
+	);
+	const afterPrune = await run(
+		"printf '%s\\n' \"$SCCACHE_DIR\"; mkdir -p \"$SCCACHE_DIR/tmp\" && printf 'ok\\n'",
+	);
+	check(
+		"a build after prune still reports the shared sccache directory",
+		afterPrune.text.includes(sharedCachePath),
+		afterPrune.text.split("\n").slice(-3)[0],
+	);
+	check(
+		"so sccache can recreate its own temp directory",
+		afterPrune.text.includes("ok") && existsSync(join(sharedCachePath, "tmp")),
 	);
 } finally {
 	for (const log of logs) {

@@ -36,6 +36,7 @@
  */
 import { spawn } from "node:child_process";
 import { appendFileSync, mkdirSync, utimesSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
@@ -157,6 +158,17 @@ export async function resolveBuildContext(): Promise<BuildContext> {
 	return { roots, ioRoot };
 }
 
+/**
+ * Stable per-user sccache directory, outside every worker build root. The sccache
+ * server is shared per user, so pointing it under a prunable root leaves the daemon
+ * failing after retirement removes that root. `XDG_CACHE_HOME` is read from the
+ * session environment before the build overrides it for per-worker caches.
+ */
+export function sharedSccacheDir(base: NodeJS.ProcessEnv = process.env): string {
+	const cacheHome = base.XDG_CACHE_HOME?.trim() || join(base.HOME?.trim() || homedir(), ".cache");
+	return join(cacheHome, "sccache");
+}
+
 /** The environment a build runs with: filtered, plus the worker's own roots. */
 export function buildEnvironment(
 	roots: BuildRoots | null,
@@ -174,7 +186,7 @@ export function buildEnvironment(
 		CARGO_TARGET_DIR: roots.output,
 		npm_config_cache: join(roots.cache, "npm"),
 		CCACHE_DIR: join(roots.cache, "ccache"),
-		SCCACHE_DIR: join(roots.cache, "sccache"),
+		SCCACHE_DIR: sharedSccacheDir(base),
 		XDG_CACHE_HOME: roots.cache,
 		TMPDIR: roots.tmp,
 	};

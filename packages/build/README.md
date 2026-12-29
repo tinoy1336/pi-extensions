@@ -26,7 +26,11 @@ command is the command's own failure, reported with its exit code.
 
 A crew worker's build runs against that worker's own output, cache and temporary directories,
 exported into the spawned environment so two workers never contend on `target/`,
-`node_modules` or a bundle output tree. The store that holds those roots belongs to the
+`node_modules` or a bundle output tree. `SCCACHE_DIR` is the exception: the sccache server is
+shared per user, so builds point it at a stable per-user cache (`$XDG_CACHE_HOME/sccache`,
+falling back to `~/.cache/sccache`) outside every worker root. Pruning a retired worker's
+root therefore cannot leave the shared daemon pointing at a deleted cache or temp directory.
+The store that holds those roots belongs to the
 io-guard package (`@tinoy/pi-io-guard` — `ioRoot()` in `claims.ts`, `identityHolder()` in
 `identity.ts`), and this package reaches it through a guarded dynamic import resolved on the
 first build call — never at load.
