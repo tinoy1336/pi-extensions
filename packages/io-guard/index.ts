@@ -791,7 +791,8 @@ export default function (pi: ExtensionAPI): void {
 				),
 				maxAgeHours: Type.Optional(
 					Type.Number({
-						description: "reap: reclaim state untouched for this many hours (default 168).",
+						description:
+							"reap: reclaim state untouched for this many hours (default 168) and enforce the build cap of 8 roots / 80 GiB oldest first, keeping live workers' roots.",
 					}),
 				),
 			}),

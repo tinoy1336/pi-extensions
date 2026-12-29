@@ -55,10 +55,10 @@ process.env.PI_SESSION_ID = "probe";
 process.chdir(work);
 
 const { default: ioGuard } = await import("./index.ts");
-const { ioRoot, writeClaim } = await import("./claims.ts");
+const { buildRootPath, ioRoot, writeClaim } = await import("./claims.ts");
 const { readHolder, release, tryAcquire, tryAcquireWithGrace } = await import("./locks.ts");
 const { listAllOutcomes, listPending, park, pendingPath } = await import("./pend.ts");
-const { reap } = await import("./reap.ts");
+const { pruneBuildRoot, reap } = await import("./reap.ts");
 const { hashOf } = await import("./versions.ts");
 
 const root = ioRoot();
@@ -529,6 +529,44 @@ check("the reaper removes the old pending proposal", reapReport.pendingEntries >
 check("the expired proposal is no longer pending", pendingFor(expiredPath).length === 0);
 const expiredOutcome = outcomesFor(expiredPath).find((o) => o.id === expiredEntry?.id);
 check("the reaped proposal records an EXPIRED outcome", expiredOutcome?.status === "expired");
+
+// ── build roots: retirement prune and the bounded cap ───────────────────────
+console.log("build-root prune and cap");
+const pruned = buildRootPath(root, "probe-retired");
+mkdirSync(join(pruned, "out"), { recursive: true });
+writeFileSync(join(pruned, "out", "blob.bin"), "x".repeat(4096));
+const prunedBytes = pruneBuildRoot(root, "probe-retired");
+check(
+	"pruneBuildRoot removes a retired worker's build root and reports freed bytes",
+	prunedBytes >= 4096 && !existsSync(pruned),
+	`${prunedBytes} bytes`,
+);
+const oldRoot = buildRootPath(root, "probe-old");
+const midRoot = buildRootPath(root, "probe-mid");
+const liveRoot = buildRootPath(root, "probe-live");
+for (const p of [oldRoot, midRoot, liveRoot]) mkdirSync(join(p, "out"), { recursive: true });
+writeFileSync(join(oldRoot, "out", "blob.bin"), "a".repeat(4096));
+writeFileSync(join(midRoot, "out", "blob.bin"), "b".repeat(4096));
+writeFileSync(join(liveRoot, "out", "blob.bin"), "c".repeat(4096));
+const oldTime = Date.now() / 1000 - 3600;
+utimesSync(oldRoot, oldTime, oldTime);
+utimesSync(midRoot, oldTime + 60, oldTime + 60);
+mkdirSync(join(root, "runtime"), { recursive: true });
+writeFileSync(
+	join(root, "runtime", "probe-live.json"),
+	JSON.stringify({ pid: process.pid, procStart: null, at: Date.now() }),
+);
+const capped = reap(root, 7 * 24 * 3600 * 1000, {
+	maxBuildRoots: 2,
+	maxBuildBytes: 1024 * 1024 * 1024,
+});
+check(
+	"the cap pass evicts the oldest untouched build root",
+	!existsSync(oldRoot) && capped.buildRoots >= 1,
+	`evicted=${capped.buildRoots}`,
+);
+check("the cap pass keeps a newer build root", existsSync(midRoot));
+check("the cap pass keeps a live worker's build root", existsSync(liveRoot));
 const afterExpire = await startWrite("write", expiredPath, "after-expire", {
 	content: "e3\n",
 });

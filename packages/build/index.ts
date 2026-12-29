@@ -35,7 +35,7 @@
  *     present.
  */
 import { spawn } from "node:child_process";
-import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
@@ -86,6 +86,7 @@ export interface BuildContext {
 
 interface CrewClaims {
 	ioRoot: () => string;
+	buildRootPath: (root: string, worker: string) => string;
 }
 interface WorkerIdentityLike {
 	worker: string;
@@ -113,7 +114,11 @@ function loadCrew(): Promise<{ claims: CrewClaims; identity: CrewIdentity } | nu
 	).then((modules) => {
 		if (!modules) return null;
 		const [claims, identity] = modules as [CrewClaims, CrewIdentity];
-		if (typeof claims?.ioRoot !== "function" || typeof identity?.identityHolder !== "function") {
+		if (
+			typeof claims?.ioRoot !== "function" ||
+			typeof claims?.buildRootPath !== "function" ||
+			typeof identity?.identityHolder !== "function"
+		) {
 			hookLog("build", "neighbour-absent", {
 				neighbour: IO_GUARD_PACKAGE,
 				effect: "the crew store is reachable but does not export ioRoot/identityHolder",
@@ -133,7 +138,7 @@ export async function resolveBuildContext(): Promise<BuildContext> {
 	const ioRoot = crew.claims.ioRoot();
 	const me = crew.identity.identityHolder(ioRoot).get();
 	if (!me) return { roots: null, ioRoot };
-	const base = join(ioRoot, "build", me.worker);
+	const base = crew.claims.buildRootPath(ioRoot, me.worker);
 	const roots: BuildRoots = {
 		output: join(base, "out"),
 		cache: join(base, "cache"),
@@ -142,6 +147,13 @@ export async function resolveBuildContext(): Promise<BuildContext> {
 		worker: me.worker,
 	};
 	for (const d of [roots.output, roots.cache, roots.tmp]) mkdirSync(d, { recursive: true });
+	// The reaper ages a build root by the root's own mtime, so stamp it on use.
+	const now = new Date();
+	try {
+		utimesSync(base, now, now);
+	} catch {
+		/* best effort: the root still exists for this build */
+	}
 	return { roots, ioRoot };
 }
 

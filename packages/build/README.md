@@ -33,7 +33,8 @@ first build call — never at load.
 
 Without that package the tool still works: the build runs with the session's own environment and
 its log goes to `/tmp/pi-build-logs`, and the absence is reported once by name on the diagnostics
-log, with the install hint. `@tinoy/pi-io-guard` is declared as an optional peer, so npm never
+log, with the install hint. Each build stamps the worker root's mtime so the io-guard reaper
+ages the root by last use; fleet prunes the root when the worker retires. `@tinoy/pi-io-guard` is declared as an optional peer, so npm never
 installs it for you and never fails because it is missing.
 
 ## Works better with

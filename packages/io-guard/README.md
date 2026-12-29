@@ -78,6 +78,15 @@ worker's next write to that path receives the outcome in its tool result or refu
 after a merge it must re-read the file before a whole-file write because the merged
 content is not trusted in its session yet.
 
+## Reaping and the build cap
+
+`io_status reap` (and the start of every foreman session) reclaims state untouched past the age
+threshold: spooled read bodies, parked proposals and scratch trees. Per-worker build roots
+under `build/<worker>/` age by the root's own mtime, which the build package stamps on every
+build, so a warm root survives while it is in use. A retired worker's root is pruned by fleet
+on retirement. Even inside the age window, the build tree is capped at 8 roots and 80 GiB,
+evicting the oldest untouched roots first and keeping roots whose worker process is live.
+
 ## Registers
 
 `io_status`.

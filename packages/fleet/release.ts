@@ -18,6 +18,7 @@
  */
 import { hookLog } from "@tinoy/pi-ext-lib";
 import { readClaim, reclaimClaim, writeClaim } from "@tinoy/pi-io-guard/claims.ts";
+import { pruneBuildRoot } from "@tinoy/pi-io-guard/reap.ts";
 import { releaseWorkerLeases } from "./leases.ts";
 import type { Worker } from "./roster.ts";
 
@@ -47,6 +48,17 @@ export function withdrawClaim(ioRootPath: string, w: Worker): void {
 export function releaseClaim(ioRootPath: string, w: Worker): void {
 	w.state = "retired";
 	withdrawClaim(ioRootPath, w);
+	// A retired worker never resumes warm, so its build root is dead weight on the
+	// root filesystem. Settlement keeps the root for warm reuse; retirement drops it.
+	try {
+		const bytes = pruneBuildRoot(ioRootPath, w.name);
+		if (bytes > 0) hookLog("fleet", "build-root-pruned", { worker: w.name, bytes });
+	} catch (error) {
+		hookLog("fleet", "build-root-prune-failed", {
+			worker: w.name,
+			reason: error instanceof Error ? error.message : String(error),
+		});
+	}
 }
 
 /**

@@ -25,6 +25,13 @@ export function ioRoot(): string {
 	return join(homedir(), ".local", "pi", "foreman", "io");
 }
 
+/** One worker's private build roots, the tree the build package's crew isolation
+ *  creates. The build package writes it and fleet prunes it on retirement, so the
+ *  location has one owner here. */
+export function buildRootPath(root: string, worker: string): string {
+	return join(root, "build", worker);
+}
+
 export interface ClaimRecord {
 	worker: string;
 	sessionId: string;

@@ -33,6 +33,7 @@ import {
 } from "@tinoy/pi-ext-lib";
 import { ioRoot, readClaim, writeClaim } from "@tinoy/pi-io-guard/claims.ts";
 import { identityClaimLive } from "@tinoy/pi-io-guard/identity.ts";
+import { reap } from "@tinoy/pi-io-guard/reap.ts";
 import { Type } from "typebox";
 import * as adopt from "./adopt.ts";
 import * as board from "./board.ts";
@@ -3955,6 +3956,13 @@ export default function (pi: ExtensionAPI): void {
 		// foreman spawns, so without it a plain `pi` started from a worker's shell
 		// would come up as a foreman.
 		alive = true;
+		// Bound the crew store on session start: age and cap reap of build roots,
+		// parked proposals and scratch. Best effort; startup must not fail on it.
+		try {
+			reap(ioRoot());
+		} catch {
+			/* disk housekeeping never blocks a session start */
+		}
 		if (
 			mode.isOn(session) ||
 			(process.env.PI_FOREMAN === "1" && process.env.PI_SUBAGENT_CHILD !== "1")

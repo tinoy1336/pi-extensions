@@ -6,7 +6,7 @@
  * Every store path is pointed at a scratch directory before its module is imported,
  * so the crew's live roster, claims and run records are never touched.
  */
-import { mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { globOverlap } from "@tinoy/pi-ext-lib";
@@ -280,6 +280,21 @@ try {
 	);
 	const emptyFollowUp = resumeClaim(afterSettle, { owns: [], exclusive: [] }, "alice");
 	check("a warm assign naming no owns after release is refused", "error" in emptyFollowUp);
+
+	// A settled worker stays warm so its build root survives; a retired worker's
+	// root is pruned because it never resumes.
+	const buildOf = (name: string) => join(ioRootPath, "build", name);
+	mkdirSync(join(buildOf("alice"), "out"), { recursive: true });
+	writeFileSync(join(buildOf("alice"), "out", "blob.bin"), "x".repeat(2048));
+	check(
+		"releaseSettledClaim keeps the worker's build root for warm reuse",
+		existsSync(buildOf("alice")),
+	);
+	const retiredWorker = roster.newWorker("bob", "fleet");
+	mkdirSync(join(buildOf("bob"), "out"), { recursive: true });
+	writeFileSync(join(buildOf("bob"), "out", "blob.bin"), "y".repeat(2048));
+	release.releaseClaim(ioRootPath, retiredWorker);
+	check("releaseClaim prunes the retired worker's build root", !existsSync(buildOf("bob")));
 
 	const reportDir = join(scratch, "artifacts");
 	const reportFile = join(reportDir, "report.md");
