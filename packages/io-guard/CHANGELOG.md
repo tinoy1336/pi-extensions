@@ -1,3 +1,9 @@
+## [0.3.4](https://github.com/tinoy1336/pi-extensions/compare/io-guard-v0.3.3...io-guard-v0.3.4) (2026-12-29)
+
+### Bug Fixes
+
+* **build:** keep sccache in a shared user cache outside worker roots ([65a9023](https://github.com/tinoy1336/pi-extensions/commit/65a9023e456097fbdd8e914a5ffc274307486377))
+
 ## [0.3.3](https://github.com/tinoy1336/pi-extensions/compare/io-guard-v0.3.2...io-guard-v0.3.3) (2026-12-29)
 
 ### Bug Fixes
