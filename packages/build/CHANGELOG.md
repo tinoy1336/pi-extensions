@@ -1,3 +1,9 @@
+## [0.4.2](https://github.com/tinoy1336/pi-extensions/compare/build-v0.4.1...build-v0.4.2) (2026-12-29)
+
+### Bug Fixes
+
+* **build:** keep sccache in a shared user cache outside worker roots ([65a9023](https://github.com/tinoy1336/pi-extensions/commit/65a9023e456097fbdd8e914a5ffc274307486377))
+
 ## [0.4.1](https://github.com/tinoy1336/pi-extensions/compare/build-v0.4.0...build-v0.4.1) (2026-12-29)
 
 ### Bug Fixes
