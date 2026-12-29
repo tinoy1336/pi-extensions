@@ -1,3 +1,9 @@
+## [0.9.1](https://github.com/tinoy1336/pi-extensions/compare/fleet-v0.9.0...fleet-v0.9.1) (2026-12-29)
+
+### Bug Fixes
+
+* **io-guard:** bound per-worker build roots and prune them on retirement ([c109a9b](https://github.com/tinoy1336/pi-extensions/commit/c109a9bafb02fff8ebf0037e4b70109b3da22d8f))
+
 ## [0.9.0](https://github.com/tinoy1336/pi-extensions/compare/fleet-v0.8.0...fleet-v0.9.0) (2026-12-27)
 
 ### Features
