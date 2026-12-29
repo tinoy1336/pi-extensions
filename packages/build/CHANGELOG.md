@@ -1,3 +1,9 @@
+## [0.4.1](https://github.com/tinoy1336/pi-extensions/compare/build-v0.4.0...build-v0.4.1) (2026-12-29)
+
+### Bug Fixes
+
+* **io-guard:** bound per-worker build roots and prune them on retirement ([c109a9b](https://github.com/tinoy1336/pi-extensions/commit/c109a9bafb02fff8ebf0037e4b70109b3da22d8f))
+
 ## [0.4.0](https://github.com/tinoy1336/pi-extensions/compare/build-v0.3.0...build-v0.4.0) (2026-09-26)
 
 ### Features
