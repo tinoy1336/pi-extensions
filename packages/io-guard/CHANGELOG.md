@@ -1,3 +1,9 @@
+## [0.3.3](https://github.com/tinoy1336/pi-extensions/compare/io-guard-v0.3.2...io-guard-v0.3.3) (2026-12-29)
+
+### Bug Fixes
+
+* **io-guard:** bound per-worker build roots and prune them on retirement ([c109a9b](https://github.com/tinoy1336/pi-extensions/commit/c109a9bafb02fff8ebf0037e4b70109b3da22d8f))
+
 ## [0.3.2](https://github.com/tinoy1336/pi-extensions/compare/io-guard-v0.3.1...io-guard-v0.3.2) (2026-12-27)
 
 ### Bug Fixes
